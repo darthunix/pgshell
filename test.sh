@@ -112,6 +112,9 @@ fails "$pgshell" call download "$srv/nope"
 [ "$("$pgshell" call run 'printf AB')" = AB ]                       # a bytea result reads as text
 [ "$(printf abc | "$pgshell" call run 'tr a-z A-Z' -)" = ABC ]
 [ "$("$pgshell" call run 'wc -c | tr -dc 0-9' @files:exact)" = 3000 ]
+[ "$("$pgshell" call run 'wc -c | tr -dc 0-9' @files:big)" = 5000001 ]  # beyond the argument length limit
+[ "$("$pgshell" call run 'echo hi # x')" = hi ]
+fails "$pgshell" call download "$srv"                               # a directory
 fails "$pgshell" call run 'exit 3'                                  # a non-zero exit fails the call
 PGSHELL_PSQL=$guest fails "$pgshell" call upload "$srv/z" @files:big   # lacks the server-program right
 [ ! -e "$srv/z" ]
