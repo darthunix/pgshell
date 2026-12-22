@@ -1,4 +1,4 @@
-//! Хранение файлов в таблице чанками bytea, через psql и простые INSERT/SELECT.
+//! Stores files in a table as bytea chunks, using psql and plain INSERT/SELECT.
 
 mod hex;
 mod psql;

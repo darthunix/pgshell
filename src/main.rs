@@ -4,19 +4,19 @@ use std::num::NonZeroU64;
 use std::path::Path;
 use std::process::ExitCode;
 
-use pgfile::Store;
+use pgshell::Store;
 
 const USAGE: &str = "\
-pgfile init TABLE                создать таблицу
-pgfile put  TABLE FILE [CHUNK]   загрузить файл чанками по CHUNK байт (по умолчанию 1048576)
-pgfile get  TABLE FILE OUT       выгрузить файл, загруженный под именем FILE, в OUT
-pgfile def  SQLFILE              выполнить SQL-файл с create function
-pgfile call TABLE FILE FUNC [ARG...]
-                                 вызвать FUNC(содержимое файла bytea, ARG...) и вывести результат;
-                                 ARG, равный -, читается из stdin и передаётся как bytea
+pgshell init TABLE                create the table
+pgshell put  TABLE FILE [CHUNK]   upload a file in chunks of CHUNK bytes (default 1048576)
+pgshell get  TABLE FILE OUT       download the file stored under the name FILE to OUT
+pgshell def  SQLFILE              run an SQL file with create function
+pgshell call TABLE FILE FUNC [ARG...]
+                                  call FUNC(file content as bytea, ARG...) and print the result;
+                                  an ARG of - is read from stdin and passed as bytea
 
-PGFILE_PSQL — команда запуска psql с аргументами (по умолчанию psql), например:
-  PGFILE_PSQL='docker exec -i pg psql -U postgres mydb'";
+PGSHELL_PSQL is the psql command with its arguments (default: psql), for example:
+  PGSHELL_PSQL='docker exec -i pg psql -U postgres mydb'";
 
 const DEFAULT_CHUNK: NonZeroU64 = NonZeroU64::new(1 << 20).unwrap();
 
@@ -34,7 +34,7 @@ fn main() -> ExitCode {
         [cmd, table, file, out] if cmd == "get" => {
             store(table).and_then(|s| s.get(file, Path::new(out)))
         }
-        [cmd, file] if cmd == "def" => pgfile::define(Path::new(file)),
+        [cmd, file] if cmd == "def" => pgshell::define(Path::new(file)),
         [cmd, table, file, func, ref args @ ..] if cmd == "call" => store(table).and_then(|s| {
             s.call(
                 file,
@@ -52,7 +52,7 @@ fn main() -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("pgfile: {e}");
+            eprintln!("pgshell: {e}");
             ExitCode::FAILURE
         }
     }
@@ -64,9 +64,6 @@ fn store(table: &OsStr) -> io::Result<Store> {
 
 fn chunk(size: &OsStr) -> io::Result<NonZeroU64> {
     let size = size.to_string_lossy();
-    size.parse().map_err(|_| {
-        io::Error::other(format!(
-            "размер чанка должен быть целым числом больше нуля: {size}"
-        ))
-    })
+    size.parse()
+        .map_err(|_| io::Error::other(format!("chunk size must be a positive integer: {size}")))
 }

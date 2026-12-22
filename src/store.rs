@@ -1,4 +1,4 @@
-//! Операции над таблицей с файлами.
+//! Operations on the table that holds the files.
 
 use std::ffi::OsStr;
 use std::fs::{self, File};
@@ -9,7 +9,7 @@ use std::path::Path;
 
 use crate::{hex, psql};
 
-/// Таблица, в которой хранятся файлы.
+/// A table that stores files.
 pub struct Store {
     table: String,
 }
@@ -21,7 +21,7 @@ impl Store {
         })
     }
 
-    /// Создаёт таблицу.
+    /// Creates the table.
     pub fn init(&self) -> io::Result<()> {
         let table = &self.table;
         psql::run(
@@ -36,7 +36,7 @@ impl Store {
         Ok(())
     }
 
-    /// Загружает файл чанками по `chunk` байт под именем, равным переданному пути.
+    /// Uploads a file in chunks of `chunk` bytes; the given path becomes its name.
     pub fn put(&self, path: &Path, chunk: NonZeroU64) -> io::Result<()> {
         let file = File::open(path).map_err(|e| at(path, e))?;
         let name = literal(path.as_os_str());
@@ -50,7 +50,7 @@ impl Store {
                         .take(chunk.get())
                         .read_to_end(&mut data)
                         .map_err(|e| at(path, e))?;
-                    // Пустой файл хранится как один пустой чанк.
+                    // An empty file is stored as a single empty chunk.
                     if data.is_empty() && n > 0 {
                         break;
                     }
@@ -66,7 +66,7 @@ impl Store {
                     insert.extend(b"');\n");
                     sql.write_all(&insert)?;
                 }
-                // Сюда доходим, только если файл прочитан целиком; иначе сервер откатит транзакцию.
+                // Reached only if the whole file was read; otherwise the server rolls back.
                 sql.write_all(b"commit;\n")
             },
             io::read_to_string,
@@ -74,11 +74,11 @@ impl Store {
         Ok(())
     }
 
-    /// Выгружает файл `name` в `out`. Существующий `out` не перезаписывается.
+    /// Downloads the file `name` to `out`. An existing `out` is not overwritten.
     pub fn get(&self, name: &OsStr, out: &Path) -> io::Result<()> {
         if out.symlink_metadata().is_ok() {
             return Err(io::Error::other(format!(
-                "{} уже существует",
+                "{} already exists",
                 out.display()
             )));
         }
@@ -96,7 +96,7 @@ impl Store {
 
     fn fetch(&self, name: &[u8], mut file: File) -> io::Result<()> {
         let count = self.count(name)?;
-        // Отдельный запрос на чанк: общий результат psql собрал бы в памяти целиком.
+        // One query per chunk: psql would buffer a combined result in memory.
         let received = psql::run(
             |sql| {
                 (0..count)
@@ -106,16 +106,16 @@ impl Store {
         )?;
         if received != count {
             return Err(io::Error::other(format!(
-                "получено чанков: {received} из {count}"
+                "received {received} of {count} chunks"
             )));
         }
         Ok(())
     }
 
-    /// Вызывает на сервере `func(содержимое файла, args...)` и пишет результат в `out`.
-    /// Аргумент `-` заменяется содержимым `input` типа bytea.
-    // shortcut: сервер собирает файл в одно значение bytea, это предел 1 ГБ;
-    // для больших файлов функция должна сама читать чанки из таблицы.
+    /// Calls `func(file content, args...)` on the server and writes the result to `out`.
+    /// The argument `-` is replaced with the content of `input` as bytea.
+    // shortcut: the server assembles the file into one bytea value, limited to 1 GB;
+    // for larger files the function should read the chunks from the table itself.
     pub fn call(
         &self,
         name: &OsStr,
@@ -126,7 +126,7 @@ impl Store {
     ) -> io::Result<()> {
         let func = identifier(func)?;
         let name = literal(name);
-        // Без этой проверки функция получила бы null вместо отсутствующего файла.
+        // Without this check the function would get null for a missing file.
         self.count(&name)?;
         let mut data = Vec::new();
         match args.iter().filter(|arg| **arg == "-").count() {
@@ -134,7 +134,7 @@ impl Store {
             1 => {
                 input.read_to_end(&mut data)?;
             }
-            _ => return Err(io::Error::other("аргумент - можно указать только один раз")),
+            _ => return Err(io::Error::other("argument - can be given only once")),
         }
         psql::run(
             |sql| {
@@ -163,7 +163,7 @@ impl Store {
         out.flush()
     }
 
-    /// Количество чанков файла; ошибка, если файла в таблице нет.
+    /// Number of chunks in the file; an error if the file is not in the table.
     fn count(&self, name: &[u8]) -> io::Result<u64> {
         let count = psql::run(
             |sql| {
@@ -173,15 +173,15 @@ impl Store {
             io::read_to_string,
         )?;
         match count.trim().parse() {
-            Ok(0) => Err(io::Error::other("файл не найден в таблице")),
+            Ok(0) => Err(io::Error::other("file not found in the table")),
             Ok(count) => Ok(count),
             Err(_) => Err(io::Error::other(format!(
-                "psql вернул не число чанков: {count}"
+                "psql returned an invalid chunk count: {count}"
             ))),
         }
     }
 
-    /// Пишет запрос к чанкам файла без завершающей точки с запятой.
+    /// Writes a query over the file's chunks without the trailing semicolon.
     fn select(&self, sql: &mut dyn Write, what: &str, name: &[u8], tail: &str) -> io::Result<()> {
         let mut query = format!("select {what} from {} where name = ", self.table).into_bytes();
         query.extend(name);
@@ -190,14 +190,14 @@ impl Store {
     }
 }
 
-/// Выполняет SQL-файл (например, с `create function`) одной транзакцией.
+/// Runs an SQL file (e.g. with `create function`) in a single transaction.
 pub fn define(path: &Path) -> io::Result<()> {
     let mut file = File::open(path).map_err(|e| at(path, e))?;
     psql::run(
         |sql| {
             sql.write_all(b"begin;\n")?;
             io::copy(&mut file, sql)?;
-            // Точка с запятой на случай, если в конце файла её нет.
+            // The semicolon covers files that do not end with one.
             sql.write_all(b"\n;\ncommit;\n")
         },
         io::read_to_string,
@@ -205,7 +205,7 @@ pub fn define(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Декодирует чанки из вывода psql в `file`, возвращает их количество.
+/// Decodes chunks from psql output into `file` and returns their number.
 fn receive(stdout: impl Read, file: &mut File) -> io::Result<u64> {
     let mut lines = BufReader::new(stdout);
     let (mut line, mut data, mut rows) = (Vec::new(), Vec::new(), 0);
@@ -221,8 +221,8 @@ fn receive(stdout: impl Read, file: &mut File) -> io::Result<u64> {
     }
 }
 
-/// Имена таблиц и функций подставляются в SQL как есть, поэтому допускаются только
-/// простые идентификаторы: `name` или `schema.name`.
+/// Table and function names are inserted into SQL verbatim, so only simple
+/// identifiers are allowed: `name` or `schema.name`.
 fn identifier(s: &str) -> io::Result<&str> {
     let simple = |s: &str| {
         !s.is_empty()
@@ -230,14 +230,14 @@ fn identifier(s: &str) -> io::Result<&str> {
             && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
     };
     if s.split('.').count() > 2 || !s.split('.').all(simple) {
-        return Err(io::Error::other(format!("недопустимое имя: {s}")));
+        return Err(io::Error::other(format!("invalid name: {s}")));
     }
     Ok(s)
 }
 
-/// Строковый литерал SQL.
-// shortcut: рассчитан на standard_conforming_strings = on (значение по умолчанию),
-// для серверов с off понадобятся литералы E'...'.
+/// An SQL string literal.
+// shortcut: assumes standard_conforming_strings = on (the default),
+// servers with it off would need E'...' literals.
 fn literal(s: &OsStr) -> Vec<u8> {
     let mut out = vec![b'\''];
     for &b in s.as_bytes() {

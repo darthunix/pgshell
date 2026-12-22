@@ -1,8 +1,8 @@
-//! Шестнадцатеричная запись bytea: `\x00ff`.
+//! Hex notation of bytea: `\x00ff`.
 
 use std::io;
 
-/// Добавляет в `out` запись `data`.
+/// Appends the hex notation of `data` to `out`.
 pub fn encode(out: &mut Vec<u8>, data: &[u8]) {
     const DIGITS: &[u8; 16] = b"0123456789abcdef";
     out.extend(b"\\x");
@@ -11,9 +11,9 @@ pub fn encode(out: &mut Vec<u8>, data: &[u8]) {
     }
 }
 
-/// Декодирует запись `text` и добавляет байты в `out`.
+/// Decodes the hex notation in `text` and appends the bytes to `out`.
 pub fn decode(out: &mut Vec<u8>, text: &[u8]) -> io::Result<()> {
-    let bad = || io::Error::other("psql вернул не bytea в формате hex");
+    let bad = || io::Error::other("psql did not return bytea in hex format");
     let digit = |b: u8| (b as char).to_digit(16).map(|d| d as u8).ok_or_else(bad);
     let (pairs, rest) = text.strip_prefix(b"\\x").ok_or_else(bad)?.as_chunks::<2>();
     if !rest.is_empty() {
