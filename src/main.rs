@@ -16,8 +16,8 @@ pgshell call FUNC [ARG...]        call an SQL function and print the result; ARG
                                     @TABLE:FILE  stored file as bytea
                                     VALUE        plain value (@@ for a leading @)
 
-PGSHELL_PSQL is the psql command with its arguments (default: psql), for example:
-  PGSHELL_PSQL='docker exec -i pg psql -U postgres mydb'";
+PGSHELL_PSQL is the psql command with its arguments (default: psql -X), for example:
+  PGSHELL_PSQL='docker exec -i pg psql -X -U postgres mydb'";
 
 const DEFAULT_CHUNK: NonZeroU64 = NonZeroU64::new(1 << 20).unwrap();
 

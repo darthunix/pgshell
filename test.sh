@@ -12,7 +12,7 @@ unset PGHOST PGPORT PGUSER PGDATABASE
 # A path with a space and a trailing database name: the whole command must be parsed.
 mkdir 'my bin'
 ln -s "$(command -v psql)" 'my bin/psql'
-export PGSHELL_PSQL="'$dir/my bin/psql' -h '$dir' -p 5432 -U postgres postgres"
+export PGSHELL_PSQL="'$dir/my bin/psql' -X -h '$dir' -p 5432 -U postgres postgres"
 query() { psql -XAt -h "$dir" -p 5432 -U postgres postgres -c "$1"; }
 
 fails() { if "$@" >/dev/null 2>&1; then echo "expected a failure: $*" >&2; exit 1; fi; }
@@ -118,6 +118,50 @@ PGSHELL_PSQL=false fails "$pgshell" get files big out
 PGSHELL_PSQL=false fails "$pgshell" put files small
 [ "$(count true)" = "$before" ]
 [ ! -e out ] && [ ! -e out.part ]
+# A client that takes no arguments, goes on after SQL errors, reports them in its output and
+# exits with 0, like an interactive psql behind a wrapper.
+cat > client <<SH
+#!/usr/bin/env bash
+[ \$# = 0 ] || { echo "unknown argument: \$1" >&2; exit 2; }
+sed '/ON_ERROR_STOP/d' | $PGSHELL_PSQL 2>&1
+exit 0
+SH
+chmod +x client
+(
+  export PGSHELL_PSQL="'$dir/client'"
+  "$pgshell" init other
+  "$pgshell" put other big
+  "$pgshell" get other big out
+  cmp big out
+  rm out
+  [ "$("$pgshell" call add 2 3)" = 5 ]
+  [ "$("$pgshell" call same @other:big @files:big)" = t ]
+  before=$(count true)
+  fails "$pgshell" init other             # exists
+  fails "$pgshell" put other big          # already uploaded
+  fails "$pgshell" put files part 1000    # conflict on the fourth chunk
+  fails "$pgshell" get nosuchtable big out
+  fails "$pgshell" def bad.sql
+  fails "$pgshell" call nofunc
+  [ "$(count true)" = "$before" ]
+  [ "$(query "select count(*) from pg_proc where proname = 'half'")" = 0 ]
+  [ ! -e out ] && [ ! -e out.part ]
+  # The server's error is shown even though the client put it in its output.
+  message=$("$pgshell" call nofunc 2>&1 || true)
+  [[ $message == *'function nofunc() does not exist'* ]]
+)
+# A session left inside a transaction, open or failed, by an interrupted run.
+for left in "insert into other values ('left', 0, '');" 'select 1/0;'; do
+  cat > session <<SH
+{ echo "begin; $left"; cat; } | '$dir/client'
+SH
+  [ "$(PGSHELL_PSQL="bash '$dir/session'" "$pgshell" call add 2 3)" = 5 ]
+done
+[ "$(query "select count(*) from other where name = 'left'")" = 0 ]
+# Notices still reach the user, and nothing else appears on stderr.
+echo 'create function note() returns int language plpgsql as $$ begin raise notice $n$hey$n$; return 1; end $$' > note.sql
+[ -z "$("$pgshell" def note.sql 2>&1)" ]
+[ "$("$pgshell" call note 2>&1 >/dev/null)" = 'NOTICE:  hey' ]
 if grep -qiE 'statement: *(copy|declare|fetch)' log; then echo 'COPY or a cursor was used' >&2; exit 1; fi
 grep -q 'statement: insert into files' log
 echo OK

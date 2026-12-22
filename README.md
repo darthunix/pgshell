@@ -18,12 +18,17 @@ Unix only. `psql` is needed at run time.
 ## Connection
 
 `PGSHELL_PSQL` holds the `psql` command with its arguments. It is parsed by `sh`,
-so quoting works. If it is not set, plain `psql` is used.
+so quoting works, and run exactly as given. If it is not set, `psql -X` is used;
+keep `-X` in your own command so that `~/.psqlrc` cannot change the output.
 
 ```sh
-export PGSHELL_PSQL='psql -h localhost -U postgres mydb'
-export PGSHELL_PSQL='docker exec -i pg psql -U postgres mydb'
+export PGSHELL_PSQL='psql -X -h localhost -U postgres mydb'
+export PGSHELL_PSQL='docker exec -i pg psql -X -U postgres mydb'
 ```
+
+Any program that reads psql input from stdin and prints psql output to stdout will
+do. Its exit code is not trusted alone: `pgshell` also checks that every statement
+succeeded and the transaction was committed.
 
 ## Files
 

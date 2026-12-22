@@ -2,7 +2,7 @@
 
 use std::ffi::OsStr;
 use std::fs::{self, File};
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, Read, Write};
 use std::num::NonZeroU64;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
@@ -24,15 +24,12 @@ impl Store {
     /// Creates the table.
     pub fn init(&self) -> io::Result<()> {
         let table = &self.table;
-        psql::run(
-            |sql| {
-                writeln!(
-                    sql,
-                    "create table {table} (name text, n int, data bytea not null, primary key (name, n));"
-                )
-            },
-            io::read_to_string,
-        )?;
+        psql::query(|sql| {
+            writeln!(
+                sql,
+                "create table {table} (name text, n int, data bytea not null, primary key (name, n));"
+            )
+        })?;
         Ok(())
     }
 
@@ -40,37 +37,32 @@ impl Store {
     pub fn put(&self, path: &Path, chunk: NonZeroU64) -> io::Result<()> {
         let file = File::open(path).map_err(|e| at(path, e))?;
         let name = literal(path.as_os_str());
-        psql::run(
-            |sql| {
-                sql.write_all(b"begin;\n")?;
-                let (mut data, mut insert) = (Vec::new(), Vec::new());
-                for n in 0.. {
-                    data.clear();
-                    (&file)
-                        .take(chunk.get())
-                        .read_to_end(&mut data)
-                        .map_err(|e| at(path, e))?;
-                    // An empty file is stored as a single empty chunk.
-                    if data.is_empty() && n > 0 {
-                        break;
-                    }
-                    insert.clear();
-                    write!(
-                        insert,
-                        "insert into {} (name, n, data) values (",
-                        self.table
-                    )?;
-                    insert.extend(&name);
-                    write!(insert, ", {n}, '")?;
-                    hex::encode(&mut insert, &data);
-                    insert.extend(b"');\n");
-                    sql.write_all(&insert)?;
+        psql::query(|sql| {
+            let (mut data, mut insert) = (Vec::new(), Vec::new());
+            for n in 0.. {
+                data.clear();
+                (&file)
+                    .take(chunk.get())
+                    .read_to_end(&mut data)
+                    .map_err(|e| at(path, e))?;
+                // An empty file is stored as a single empty chunk.
+                if data.is_empty() && n > 0 {
+                    break;
                 }
-                // Reached only if the whole file was read; otherwise the server rolls back.
-                sql.write_all(b"commit;\n")
-            },
-            io::read_to_string,
-        )?;
+                insert.clear();
+                write!(
+                    insert,
+                    "insert into {} (name, n, data) values (",
+                    self.table
+                )?;
+                insert.extend(&name);
+                write!(insert, ", {n}, '")?;
+                hex::encode(&mut insert, &data);
+                insert.extend(b"');\n");
+                sql.write_all(&insert)?;
+            }
+            Ok(())
+        })?;
         Ok(())
     }
 
@@ -96,13 +88,25 @@ impl Store {
 
     fn fetch(&self, name: &[u8], mut file: File) -> io::Result<()> {
         let count = self.count(name)?;
+        let (mut data, mut received) = (Vec::new(), 0);
         // One query per chunk: psql would buffer a combined result in memory.
-        let received = psql::run(
+        // The length after the data reveals output cut short on the way.
+        psql::run(
             |sql| {
-                (0..count)
-                    .try_for_each(|n| self.select(sql, "data", name, &format!(" and n = {n};\n")))
+                (0..count).try_for_each(|n| {
+                    self.select(sql, "data, length(data)", name, &format!(" and n = {n};\n"))
+                })
             },
-            |stdout| receive(stdout, &mut file),
+            |line| {
+                let line = line.trim_ascii();
+                if line.is_empty() {
+                    return Ok(());
+                }
+                data.clear();
+                decode_chunk(&mut data, line)?;
+                received += 1;
+                file.write_all(&data)
+            },
         )?;
         if received != count {
             return Err(io::Error::other(format!(
@@ -131,13 +135,11 @@ impl Store {
 
     /// Number of chunks in the file; an error if the file is not in the table.
     fn count(&self, name: &[u8]) -> io::Result<u64> {
-        let count = psql::run(
-            |sql| {
-                self.select(sql, "count(*)", name, "")?;
-                sql.write_all(b";\n")
-            },
-            io::read_to_string,
-        )?;
+        let count = psql::query(|sql| {
+            self.select(sql, "count(*)", name, "")?;
+            sql.write_all(b";\n")
+        })?;
+        let count = String::from_utf8_lossy(&count);
         match count.trim().parse() {
             Ok(0) => Err(io::Error::other("file not found in the table")),
             Ok(count) => Ok(count),
@@ -159,15 +161,11 @@ impl Store {
 /// Runs an SQL file (e.g. with `create function`) in a single transaction.
 pub fn define(path: &Path) -> io::Result<()> {
     let mut file = File::open(path).map_err(|e| at(path, e))?;
-    psql::run(
-        |sql| {
-            sql.write_all(b"begin;\n")?;
-            io::copy(&mut file, sql)?;
-            // The semicolon covers files that do not end with one.
-            sql.write_all(b"\n;\ncommit;\n")
-        },
-        io::read_to_string,
-    )?;
+    psql::query(|sql| {
+        io::copy(&mut file, sql)?;
+        // The semicolon covers files that do not end with one.
+        sql.write_all(b"\n;\n")
+    })?;
     Ok(())
 }
 
@@ -217,27 +215,24 @@ pub fn call(
         }
     }
     query.extend(b");\n");
-    psql::run(
-        |sql| sql.write_all(&query),
-        |mut stdout| io::copy(&mut stdout, out),
-    )?;
+    out.write_all(&psql::query(|sql| sql.write_all(&query))?)?;
     out.flush()
 }
 
-/// Decodes chunks from psql output into `file` and returns their number.
-fn receive(stdout: impl Read, file: &mut File) -> io::Result<u64> {
-    let mut lines = BufReader::new(stdout);
-    let (mut line, mut data, mut rows) = (Vec::new(), Vec::new(), 0);
-    loop {
-        line.clear();
-        if lines.read_until(b'\n', &mut line)? == 0 {
-            return Ok(rows);
-        }
-        data.clear();
-        hex::decode(&mut data, line.strip_suffix(b"\n").unwrap_or(&line))?;
-        file.write_all(&data)?;
-        rows += 1;
+/// Decodes an output line `\x<hex>|<length>` and appends the bytes to `out`.
+fn decode_chunk(out: &mut Vec<u8>, line: &[u8]) -> io::Result<()> {
+    let bad = || {
+        let line = String::from_utf8_lossy(&line[..line.len().min(200)]);
+        io::Error::other(format!(
+            "expected a chunk of the file, psql returned: {line}"
+        ))
+    };
+    let bar = line.iter().position(|&b| b == b'|').ok_or_else(bad)?;
+    hex::decode(out, &line[..bar]).map_err(|_| bad())?;
+    if line[bar + 1..] != *out.len().to_string().as_bytes() {
+        return Err(bad());
     }
+    Ok(())
 }
 
 /// Table and function names are inserted into SQL verbatim, so only simple
@@ -271,4 +266,20 @@ fn literal(s: &OsStr) -> Vec<u8> {
 
 fn at(path: &Path, e: io::Error) -> io::Error {
     io::Error::new(e.kind(), format!("{}: {e}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cut_chunk_is_rejected() {
+        let mut data = Vec::new();
+        decode_chunk(&mut data, b"\\x0102|2").unwrap();
+        assert_eq!(data, [1, 2]);
+        decode_chunk(&mut Vec::new(), b"\\x|0").unwrap();
+        for line in [&b"\\x01"[..], b"\\x01|2", b"\\x0102|", b"ERROR:  oops"] {
+            assert!(decode_chunk(&mut Vec::new(), line).is_err());
+        }
+    }
 }
