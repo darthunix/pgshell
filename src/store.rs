@@ -173,6 +173,10 @@ pub fn define(path: &Path) -> io::Result<()> {
 ///
 /// `-` stands for the content of `input` and `@TABLE:FILE` for a stored file, both as bytea.
 /// `@@` at the start escapes a literal `@`.
+///
+/// A single `bytea` result, which psql prints as `\x`-hex, is written out as its raw bytes;
+/// any other result (text, a number, several columns) is not valid `\x`-hex and is written
+/// verbatim. So `run` and `download` read as text or rebuild a file without a flag.
 pub fn call(
     func: &str,
     args: &[&OsStr],
@@ -215,7 +219,13 @@ pub fn call(
         }
     }
     query.extend(b");\n");
-    out.write_all(&psql::query(|sql| sql.write_all(&query))?)?;
+    let output = psql::query(|sql| sql.write_all(&query))?;
+    let mut bytes = Vec::new();
+    if hex::decode(&mut bytes, output.trim_ascii()).is_ok() {
+        out.write_all(&bytes)?;
+    } else {
+        out.write_all(&output)?;
+    }
     out.flush()
 }
 

@@ -77,20 +77,37 @@ Arguments are passed in order:
 | `-`           | stdin as `bytea`, at most once per call         |
 | `@@user`      | the plain value `@user`                         |
 
-```sql
--- bytes.sql
-create or replace function head(data bytea, len int) returns bytea
-  language sql as $$ select substr(data, 1, len) $$;
-create or replace function append(data bytea, tail bytea) returns bytea
-  language sql as $$ select data || tail $$;
-revoke execute on function head(bytea, int), append(bytea, bytea) from public;
-```
+`script/tools.sql` ships three such functions that move data between the
+database and the server with `COPY ... FROM/TO PROGRAM`, which runs on the
+server and so works even where COPY to the client does not:
 
 ```sh
-pgshell def  bytes.sql
-pgshell call head @files:photo.jpg 16
-pgshell call append @files:photo.jpg - < tail.bin
+pgshell def script/tools.sql
+
+# a stored file (assembled from its chunks) to a file on the server
+pgshell call upload /srv/photo.jpg @files:photo.jpg
+
+# a local file straight to the server, without storing it first
+cat report.pdf | pgshell call upload /srv/report.pdf -
+
+# a server file back out, rebuilt byte for byte
+pgshell call download /srv/photo.jpg > photo.jpg
+
+# run a program on the server, feeding it a stored file as stdin
+pgshell call run 'tar tz' @files:archive.tgz
 ```
+
+`run` and `download` return `bytea`. `call` writes a single `bytea` result as
+its raw bytes (a program's output reads as text, a file comes back whole); any
+other result prints as text. In SQL you can wrap the result yourself:
+
+```sql
+select convert_from(run('uname -a'), 'UTF8');
+select upload('/srv/photo.jpg.gz', run('gzip -9', download('/srv/photo.jpg')));
+```
+
+They need `perl` and the `pg_execute_server_program` role on the server; read the
+header of `script/tools.sql` before granting it.
 
 For files too large to assemble in memory, take the file name as a plain value
 and read the chunks inside the function:
@@ -124,6 +141,8 @@ separated by `|`.
   file as `create function`, so that the function is never open to all.
 - With `@TABLE:FILE` the calling role needs `SELECT` on the table, because the
   file is assembled on its behalf.
+- The `script/tools.sql` functions run `COPY ... PROGRAM`, so the calling role
+  needs the `pg_execute_server_program` role (grant it only to trusted roles).
 
 ## Limitations
 
@@ -137,6 +156,9 @@ separated by `|`.
 - File content is part of the query text, so it can end up in the server log if
   the server logs statements.
 - Small chunks are slow, because every chunk is a separate query.
+- `upload`, `download` and `run` (in `script/tools.sql`) pass the whole content
+  through memory and need `perl` on the server; `run` sends the program's
+  standard error to the server log, not to the caller.
 
 ## Tests
 

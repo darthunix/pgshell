@@ -2,6 +2,7 @@
 # Runs pgshell against a temporary PostgreSQL cluster (unix socket only).
 set -euo pipefail
 pgshell=${1:?absolute path to the binary is required}
+tools="$(cd "$(dirname "$0")" && pwd)/script/tools.sql"
 dir=$(mktemp -d)
 trap 'pg_ctl -D "$dir/db" -m immediate stop >/dev/null 2>&1 || true; rm -rf "$dir"' EXIT
 cd "$dir"
@@ -94,6 +95,32 @@ echo 'create function half(data bytea) returns int language sql as $$ select 1 $
 fails "$pgshell" def bad.sql
 fails "$pgshell" def nofile.sql
 [ "$(query "select count(*) from pg_proc where proname = 'half'")" = 0 ]
+
+# Server-side tools in script/tools.sql: file I/O and running a program via COPY PROGRAM.
+# They need perl and the pg_execute_server_program role (here, the local superuser).
+# A single bytea result comes back as its raw bytes, so a file rebuilds and output reads as text.
+"$pgshell" def "$tools"
+srv="$dir/srv"; mkdir "$srv"
+[ "$("$pgshell" call upload "$srv/big" @files:big)" = 5000001 ]     # a stored file to the server fs; byte count
+cmp big "$srv/big"
+"$pgshell" call download "$srv/big" > out; cmp big out; rm out      # and back out, rebuilt byte for byte
+printf 'hi\0\377' | "$pgshell" call upload "$srv/small" - >/dev/null   # stdin to the server fs
+"$pgshell" call download "$srv/small" > out; cmp "$srv/small" out; rm out
+[ "$("$pgshell" call upload "$srv/x" '\x00ff')" = 2 ]               # a plain bytea value
+"$pgshell" call download "$srv/x" > out; cmp "$srv/x" out; rm out
+fails "$pgshell" call download "$srv/nope"
+[ "$("$pgshell" call run 'printf AB')" = AB ]                       # a bytea result reads as text
+[ "$(printf abc | "$pgshell" call run 'tr a-z A-Z' -)" = ABC ]
+[ "$("$pgshell" call run 'wc -c | tr -dc 0-9' @files:exact)" = 3000 ]
+fails "$pgshell" call run 'exit 3'                                  # a non-zero exit fails the call
+PGSHELL_PSQL=$guest fails "$pgshell" call upload "$srv/z" @files:big   # lacks the server-program right
+[ ! -e "$srv/z" ]
+# A text result that is not valid \x-hex passes through unchanged.
+[ "$("$pgshell" call digest @files:big)" = "$(openssl md5 < big | sed 's/.* //')" ]
+# A session that leaves \timing on must not leak "Time:" lines into the result.
+printf '%s\n' '#!/usr/bin/env bash' "{ echo '\\timing on'; cat; } | $PGSHELL_PSQL" > timing
+chmod +x timing
+[ "$(PGSHELL_PSQL="bash '$dir/timing'" "$pgshell" call add 2 3)" = 5 ]
 
 # A conflict on the fourth chunk rolls back the first three.
 cp exact part; cat small >> part

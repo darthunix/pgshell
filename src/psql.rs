@@ -9,6 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// that takes no psql flags.
 const SETTINGS: &[u8] = b"\\set ON_ERROR_STOP on
 \\set QUIET on
+\\timing off
 \\pset format unaligned
 \\pset tuples_only on
 ";

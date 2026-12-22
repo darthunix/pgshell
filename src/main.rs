@@ -11,7 +11,8 @@ pgshell init TABLE                create the table
 pgshell put  TABLE FILE [CHUNK]   upload a file in chunks of CHUNK bytes (default 1048576)
 pgshell get  TABLE FILE OUT       download the file stored under the name FILE to OUT
 pgshell def  SQLFILE              run an SQL file with create function
-pgshell call FUNC [ARG...]        call an SQL function and print the result; ARG is one of:
+pgshell call FUNC [ARG...]        call an SQL function and print its result; a single bytea
+                                  result is written as its raw bytes. ARG is one of:
                                     -            stdin as bytea
                                     @TABLE:FILE  stored file as bytea
                                     VALUE        plain value (@@ for a leading @)
