@@ -18,15 +18,22 @@ const SETTINGS: &[u8] = b"\\set ON_ERROR_STOP on
 
 /// A wrapper may return to a session where an interrupted run left a transaction open, and
 /// our commit would then save its remains. The message level hides the usual warning that
-/// there is nothing to roll back. The last two settings are what our literals and the parsing
-/// of bytea rely on.
-const BEGIN: &[u8] = b"set client_min_messages = error;
+/// there is nothing to roll back.
+const ROLLBACK: &[u8] = b"set client_min_messages = error;
 rollback;
 reset client_min_messages;
-begin;
+";
+
+/// The settings are what our literals and the parsing of bytea rely on.
+const BEGIN: &[u8] = b"begin;
 set local standard_conforming_strings = on;
 set local bytea_output = hex;
 ";
+
+/// SQL condition that holds in the session a run began in. A wrapper may go on with a new
+/// psql when the old one is lost, and with it our transaction: there this raises an error,
+/// so a statement that relies on the ones before it must not run without it.
+pub const SAME_SESSION: &str = "current_setting('pgshell.run') <> ''";
 
 /// An id that no other run uses, safe inside an SQL literal.
 pub fn unique_id() -> String {
@@ -43,7 +50,8 @@ pub fn unique_id() -> String {
 ///
 /// The exit status alone does not prove success: an interactive psql behind a wrapper goes on
 /// after an error and exits with 0. So the script also prints marks: at the start, before the
-/// commit, where any earlier error in the transaction makes it fail, and after the commit.
+/// commit, where any earlier error in the transaction or a change of the session makes it
+/// fail, and after the commit.
 pub fn run(
     script: impl FnOnce(&mut dyn Write) -> io::Result<()> + Send,
     mut on_line: impl FnMut(&[u8]) -> io::Result<()>,
@@ -54,7 +62,7 @@ pub fn run(
         format!("pgshell-done-{id}"),
         format!("pgshell-committed-{id}"),
     ];
-    let [start, done, committed] = &marks;
+    let ([start, done, committed], id) = (&marks, &id);
 
     // The command is parsed by sh, so quoting works: `ssh host psql "my db"`.
     let mut child = Command::new("sh")
@@ -70,11 +78,18 @@ pub fn run(
     let (sent, received) = thread::scope(|s| {
         let writer = s.spawn(move || {
             stdin.write_all(SETTINGS)?;
+            stdin.write_all(ROLLBACK)?;
+            // Outside the transaction: an SQL file may have a commit of its own.
+            writeln!(stdin, "set pgshell.run = '{id}';")?;
             stdin.write_all(BEGIN)?;
             writeln!(stdin, "select '{start}';")?;
             script(&mut stdin)?;
             // Not reached if the script failed: without the commit the server rolls back.
-            write!(stdin, "select '{done}';\ncommit;\nselect '{committed}';\n")
+            write!(
+                stdin,
+                "select '{done}' where current_setting('pgshell.run') = '{id}';\n\
+                 commit;\nselect '{committed}';\n"
+            )
         });
         let received = receive(BufReader::new(stdout), &marks, &mut on_line);
         (

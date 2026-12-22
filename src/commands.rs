@@ -19,10 +19,18 @@ pub fn init() -> io::Result<()> {
 pub fn upload(path: &Path, remote: &OsStr, chunk: NonZeroU32) -> io::Result<()> {
     let file = File::open(path).map_err(|e| at(path, e))?;
     let id = psql::unique_id();
-    psql::query(|sql| {
-        send(sql, &id, file, path, chunk)?;
+    let mut sent = 0;
+    let written = psql::query(|sql| {
+        sent = send(sql, &id, file, path, chunk)?;
         sql.write_all(&function("pgshell_write", &id, remote, ""))
     })?;
+    let written = String::from_utf8_lossy(&written);
+    if written.trim() != sent.to_string() {
+        return Err(io::Error::other(format!(
+            "sent {sent} bytes, the server wrote: {}",
+            written.trim()
+        )));
+    }
     Ok(())
 }
 
@@ -69,19 +77,20 @@ pub fn run(command: &OsStr, input: bool, chunk: NonZeroU32) -> io::Result<()> {
 fn function(func: &str, id: &str, arg: &OsStr, tail: &str) -> Vec<u8> {
     let mut sql = format!("select {func}('{id}', ").into_bytes();
     sql.extend(literal(arg));
-    sql.extend(format!("{tail});\n").as_bytes());
+    sql.extend(format!("{tail}) where {};\n", psql::SAME_SESSION).as_bytes());
     sql
 }
 
-/// Writes inserts that put `input` into the buffer; `name` is for error messages.
+/// Writes inserts that put `input` into the buffer and returns its size; `name` is for
+/// error messages.
 fn send(
     sql: &mut dyn Write,
     id: &str,
     mut input: impl Read,
     name: &Path,
     chunk: NonZeroU32,
-) -> io::Result<()> {
-    let (mut data, mut insert) = (Vec::new(), Vec::new());
+) -> io::Result<usize> {
+    let (mut data, mut insert, mut size) = (Vec::new(), Vec::new(), 0);
     for n in 0.. {
         data.clear();
         (&mut input)
@@ -91,13 +100,14 @@ fn send(
         if data.is_empty() {
             break;
         }
+        size += data.len();
         insert.clear();
-        write!(insert, "insert into pgshell_buffer values ('{id}', {n}, '")?;
+        write!(insert, "insert into pgshell_buffer select '{id}', {n}, '")?;
         hex::encode(&mut insert, &data);
-        insert.extend(b"');\n");
+        writeln!(insert, "'::bytea where {};", psql::SAME_SESSION)?;
         sql.write_all(&insert)?;
     }
-    Ok(())
+    Ok(size)
 }
 
 /// Runs `fill`, which puts data into the buffer and returns the number of chunks, then

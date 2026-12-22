@@ -133,6 +133,8 @@ SQL
   fails "$pgshell" call 'size(null);drop table pgshell_buffer;--' x
   # Notices still reach the user.
   [ "$("$pgshell" call note 2>&1 >/dev/null)" = 'NOTICE:  hey' ]
+  echo 'begin; create function own() returns int language sql as $$ select 1 $$; commit;' > own.sql
+  "$pgshell" def own.sql 2>/dev/null
   # An error in the middle of an SQL file rolls back all of it.
   echo 'create function half() returns int language sql as $$ select 1 $$; oops;' > bad.sql
   fails "$pgshell" def bad.sql
@@ -195,14 +197,39 @@ EOF
   )
 }
 
+# A wrapper that goes on with a new psql after line $k: the transaction is lost, so either
+# all is done or the command fails, and never is a part of the data used. A database of its
+# own, as rows stay in the buffer when the session that deletes them is lost too.
+swaps() {
+  query 'create database swaps' >/dev/null
+  export PGSHELL_PSQL="${PGSHELL_PSQL% postgres} swaps"
+  "$pgshell" init
+  cat > swap <<EOF
+cat > in; { head -\$k in | $PGSHELL_PSQL; tail -n +\$((k + 1)) in | $PGSHELL_PSQL; } 2>&1
+exit 0
+EOF
+  export PGSHELL_CHUNK=1000 k
+  local ok=0 failed=0
+  for ((k = 1; k <= 26; k++)); do
+    rm -f x
+    if PGSHELL_PSQL='bash ./swap' "$pgshell" upload ../exact "$PWD/x" 2>/dev/null
+    then cmp ../exact x; ok=$((ok + 1))
+    else [ ! -e x ] || cmp ../exact x; failed=$((failed + 1)); fi
+    if PGSHELL_PSQL='bash ./swap' "$pgshell" run "tee '$PWD/x'" - < ../exact > out 2>/dev/null
+    then cmp ../exact out; fi
+    cmp ../exact x 2>/dev/null || [ ! -s x ]
+  done
+  [ $ok -gt 0 ] && [ $failed -gt 5 ]
+}
+
 pids=()
-for group in files run errors functions wrappers; do
+for group in files run errors functions wrappers swaps; do
   mkdir "$group.d"
   (cd "$group.d"; $group) & pids+=($!)
 done
 failed=0
 i=0
-for group in files run errors functions wrappers; do
+for group in files run errors functions wrappers swaps; do
   wait "${pids[$i]}" || { echo "failed: $group" >&2; failed=1; }
   i=$((i + 1))
 done
