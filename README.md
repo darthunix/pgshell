@@ -151,8 +151,6 @@ separated by `|`.
 - `call` works with functions, not procedures, and cannot pass `null`.
 - Data sent through `-` must be under 512 MB: hex doubles its size and a query
   is limited to 1 GB. The same applies to the chunk size.
-- The server must use the default `standard_conforming_strings = on` and
-  `bytea_output = hex`.
 - File content is part of the query text, so it can end up in the server log if
   the server logs statements.
 - Small chunks are slow, because every chunk is a separate query.

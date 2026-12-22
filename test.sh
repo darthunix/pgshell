@@ -120,10 +120,24 @@ PGSHELL_PSQL=$guest fails "$pgshell" call upload "$srv/z" @files:big   # lacks t
 [ ! -e "$srv/z" ]
 # A text result that is not valid \x-hex passes through unchanged.
 [ "$("$pgshell" call digest @files:big)" = "$(openssl md5 < big | sed 's/.* //')" ]
-# A session that leaves \timing on must not leak "Time:" lines into the result.
-printf '%s\n' '#!/usr/bin/env bash' "{ echo '\\timing on'; cat; } | $PGSHELL_PSQL" > timing
-chmod +x timing
-[ "$(PGSHELL_PSQL="bash '$dir/timing'" "$pgshell" call add 2 3)" = 5 ]
+# Output settings left on in a session must not change the result.
+cat > settings <<SH
+{ printf '%s\n' '\timing on' '\x on' "\pset fieldsep ';'"; cat; } | $PGSHELL_PSQL
+SH
+(
+  export PGSHELL_PSQL="bash '$dir/settings'"
+  [ "$("$pgshell" call add 2 3)" = 5 ]
+  "$pgshell" get files big out; cmp big out; rm out
+)
+# Nor may server settings that change literals and the bytea format.
+quote="a\\'b"
+cp small "$quote"
+(
+  export PGOPTIONS='-c standard_conforming_strings=off -c bytea_output=escape'
+  "$pgshell" put files "$quote"
+  "$pgshell" get files "$quote" out; cmp small out; rm out
+)
+[ "$(query "select count(*) from files where name = 'a\\''b'")" = 1 ]
 
 # A conflict on the fourth chunk rolls back the first three.
 cp exact part; cat small >> part
@@ -143,7 +157,6 @@ fails "$pgshell" put 'files;drop table files' small
 fails "$pgshell" get files nofile out
 fails "$pgshell" get nosuchtable big out
 fails "$pgshell" get files small big      # OUT exists
-PGOPTIONS='-c bytea_output=escape' fails "$pgshell" get files big out
 PGSHELL_PSQL=false fails "$pgshell" get files big out
 PGSHELL_PSQL=false fails "$pgshell" put files small
 [ "$(count true)" = "$before" ]

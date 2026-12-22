@@ -259,9 +259,7 @@ fn identifier(s: &str) -> io::Result<&str> {
     Ok(s)
 }
 
-/// An SQL string literal.
-// shortcut: assumes standard_conforming_strings = on (the default),
-// servers with it off would need E'...' literals.
+/// An SQL string literal; relies on standard_conforming_strings, which psql::run turns on.
 fn literal(s: &OsStr) -> Vec<u8> {
     let mut out = vec![b'\''];
     for &b in s.as_bytes() {

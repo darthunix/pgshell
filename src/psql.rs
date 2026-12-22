@@ -12,15 +12,20 @@ const SETTINGS: &[u8] = b"\\set ON_ERROR_STOP on
 \\timing off
 \\pset format unaligned
 \\pset tuples_only on
+\\pset expanded off
+\\pset fieldsep '|'
 ";
 
 /// A wrapper may return to a session where an interrupted run left a transaction open, and
 /// our commit would then save its remains. The message level hides the usual warning that
-/// there is nothing to roll back.
+/// there is nothing to roll back. The last two settings are what our literals and the parsing
+/// of bytea rely on.
 const BEGIN: &[u8] = b"set client_min_messages = error;
 rollback;
 reset client_min_messages;
 begin;
+set local standard_conforming_strings = on;
+set local bytea_output = hex;
 ";
 
 /// Runs the SQL from `script` in one transaction and passes the output to `on_line`,
