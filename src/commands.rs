@@ -102,46 +102,59 @@ fn send(
 
 /// Runs `fill`, which puts data into the buffer and returns the number of chunks, then
 /// moves them to `out`. The number must be known before the queries for the chunks are
-/// written, and a wrapper may read all its input before it answers, hence two sessions.
+/// written, and a wrapper may read all its input before it answers. So the first session
+/// returns only the first chunk, and the rest, if any, need another one.
 fn fetch(
     id: &str,
     mut out: impl Write,
     fill: impl FnOnce(&mut dyn Write) -> io::Result<()> + Send,
 ) -> io::Result<()> {
-    let count = psql::query(fill)?;
-    let count = String::from_utf8_lossy(&count);
+    // One query per chunk: psql would buffer a combined result in memory.
+    // The length after the data reveals output cut short on the way.
+    let select = format!("select data, length(data) from pgshell_buffer where id = '{id}' and n =");
+    let delete = format!("delete from pgshell_buffer where id = '{id}'");
+    let output = psql::query(|sql| {
+        fill(sql)?;
+        writeln!(sql, "{select} 0;")?;
+        // More chunks stay for the second session.
+        writeln!(
+            sql,
+            "{delete} and not exists (select 1 from pgshell_buffer where id = '{id}' and n = 1);"
+        )
+    })?;
+    let mut lines = output.trim_ascii().split(|&b| b == b'\n');
+    let count = String::from_utf8_lossy(lines.next().unwrap_or_default());
     let count: u64 = count
         .trim()
         .parse()
         .map_err(|_| io::Error::other(format!("psql returned an invalid chunk count: {count}")))?;
-    let delete = format!("delete from pgshell_buffer where id = '{id}';\n");
+
     let (mut data, mut received) = (Vec::new(), 0);
-    // One query per chunk: psql would buffer a combined result in memory.
-    // The length after the data reveals output cut short on the way.
-    let result = psql::run(
-        |sql| {
-            for n in 0..count {
-                writeln!(
-                    sql,
-                    "select data, length(data) from pgshell_buffer where id = '{id}' and n = {n};"
-                )?;
-            }
-            sql.write_all(delete.as_bytes())
-        },
-        |line| {
-            let line = line.trim_ascii();
-            if line.is_empty() {
-                return Ok(());
-            }
-            data.clear();
-            decode_chunk(&mut data, line)?;
-            received += 1;
-            out.write_all(&data)
-        },
-    );
-    if result.is_err() {
-        // The first session has committed the chunks, so they would stay in the table.
-        let _ = psql::query(|sql| sql.write_all(delete.as_bytes()));
+    let mut receive = |line: &[u8]| {
+        let line = line.trim_ascii();
+        if line.is_empty() {
+            return Ok(());
+        }
+        data.clear();
+        decode_chunk(&mut data, line)?;
+        received += 1;
+        out.write_all(&data)
+    };
+    let mut result = lines.try_for_each(&mut receive);
+    if count > 1 {
+        result = result.and_then(|()| {
+            psql::run(
+                |sql| {
+                    (1..count).try_for_each(|n| writeln!(sql, "{select} {n};"))?;
+                    writeln!(sql, "{delete};")
+                },
+                &mut receive,
+            )
+        });
+        if result.is_err() {
+            // The first session has committed the chunks, so they would stay in the table.
+            let _ = psql::query(|sql| writeln!(sql, "{delete};"));
+        }
     }
     result?;
     if received != count {

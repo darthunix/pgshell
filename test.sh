@@ -61,6 +61,15 @@ run() {
   [ "$(echo unused | "$pgshell" run cat)" = '' ]      # stdin is passed only with -
   [ "$("$pgshell" run 'head -c 1' - < ../exact | wc -c | tr -dc 0-9)" = 1 ]   # input is not read to the end
   [ "$("$pgshell" run 'echo hi # x')" = hi ]
+  # Output of one chunk takes one session, more takes two.
+  echo "echo x >> '$PWD/sessions'; exec $PGSHELL_PSQL" > count
+  for size in 1:1 1000:1 1001:2 3000:2; do
+    : > sessions
+    PGSHELL_PSQL="bash '$PWD/count'" PGSHELL_CHUNK=1000 \
+      "$pgshell" run "head -c ${size%:*} '$dir/exact'" > out
+    head -c "${size%:*}" ../exact | cmp - out
+    [ "$(grep -c x sessions)" = "${size#*:}" ]
+  done
   fails "$pgshell" run 'exit 3'
   fails "$pgshell" run 'cat; exit 3' - < ../small
 }
