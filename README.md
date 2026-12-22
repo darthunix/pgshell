@@ -132,8 +132,9 @@ pgshell def  file_size.sql
 pgshell call file_size photo.jpg
 ```
 
-Results are printed the way `psql` prints them: `bytea` as `\x...`, columns
-separated by `|`.
+Apart from a single `bytea`, results are printed the way `psql` prints them: columns
+separated by `|`, and `bytea` among several columns or rows as `\x...`. A text result
+that itself looks like `\x41` is taken for `bytea` and decoded too.
 
 ### Permissions
 
@@ -148,7 +149,8 @@ separated by `|`.
 
 - `@TABLE:FILE` assembles the file in server memory; a `bytea` value is limited
   to 1 GB.
-- `call` works with functions, not procedures, and cannot pass `null`.
+- `call` works with functions, not procedures, and cannot pass `null` or
+  a plain `-`.
 - Data sent through `-` must be under 512 MB: hex doubles its size and a query
   is limited to 1 GB. The same applies to the chunk size.
 - File content is part of the query text, so it can end up in the server log if
