@@ -64,9 +64,9 @@ pgshell run      'tar tz' - < archive.tgz    # - passes stdin to it
 - `run` prints the output after the command has finished, and fails if it exits non-zero. Its
   standard error goes to the server log; add `2>&1` to see it.
 
-`PGSHELL_CHUNK` sets the number of bytes sent or received per query, 131072 by default.
-Larger chunks are faster. In a query and its output the data takes twice as much space, so
-lower the value if your channel limits their size.
+`PGSHELL_CHUNK` sets the number of bytes sent or received per query, 32000 by default.
+In a query and its output the data takes twice as much space, so by default a query fits into
+64 KiB, a limit some channels have. Without such a limit, larger chunks are faster.
 
 An interrupted `download` or `run` may leave its data in the buffer. When no transfer is in
 progress, clean it with:

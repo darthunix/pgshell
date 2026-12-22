@@ -23,9 +23,10 @@ pgshell call     FUNC [ARG...]  call an SQL function and print its result; a sin
 
 PGSHELL_PSQL is the psql command with its arguments (default: psql -X), for example:
   PGSHELL_PSQL='docker exec -i pg psql -X -U postgres mydb'
-PGSHELL_CHUNK is the number of bytes sent or received per query (default: 131072)";
+PGSHELL_CHUNK is the number of bytes sent or received per query (default: 32000)";
 
-const DEFAULT_CHUNK: NonZeroU32 = NonZeroU32::new(128 << 10).unwrap();
+// Hex doubles the data, and some channels drop a query longer than 64 KiB.
+const DEFAULT_CHUNK: NonZeroU32 = NonZeroU32::new(32_000).unwrap();
 
 fn main() -> ExitCode {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
