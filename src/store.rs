@@ -112,55 +112,21 @@ impl Store {
         Ok(())
     }
 
-    /// Calls `func(file content, args...)` on the server and writes the result to `out`.
-    /// The argument `-` is replaced with the content of `input` as bytea.
+    /// SQL expression for the whole content of the file `name` as one bytea value.
     // shortcut: the server assembles the file into one bytea value, limited to 1 GB;
-    // for larger files the function should read the chunks from the table itself.
-    pub fn call(
-        &self,
-        name: &OsStr,
-        func: &str,
-        args: &[&OsStr],
-        mut input: impl Read,
-        out: &mut impl Write,
-    ) -> io::Result<()> {
-        let func = identifier(func)?;
+    // for larger files the function should take a file name and read the chunks itself.
+    fn content(&self, name: &OsStr) -> io::Result<Vec<u8>> {
         let name = literal(name);
         // Without this check the function would get null for a missing file.
         self.count(&name)?;
-        let mut data = Vec::new();
-        match args.iter().filter(|arg| **arg == "-").count() {
-            0 => {}
-            1 => {
-                input.read_to_end(&mut data)?;
-            }
-            _ => return Err(io::Error::other("argument - can be given only once")),
-        }
-        psql::run(
-            |sql| {
-                let mut query = format!("select * from {func}((").into_bytes();
-                self.select(
-                    &mut query,
-                    "string_agg(data, '\\x'::bytea order by n)",
-                    &name,
-                    ")",
-                )?;
-                for arg in args {
-                    query.extend(b", ");
-                    if *arg == "-" {
-                        query.push(b'\'');
-                        hex::encode(&mut query, &data);
-                        query.extend(b"'::bytea");
-                    } else {
-                        query.extend(literal(arg));
-                    }
-                }
-                query.extend(b");\n");
-                sql.write_all(&query)
-            },
-            |mut stdout| io::copy(&mut stdout, out),
+        let mut sql = vec![b'('];
+        self.select(
+            &mut sql,
+            "string_agg(data, '\\x'::bytea order by n)",
+            &name,
+            ")",
         )?;
-        out.flush()
+        Ok(sql)
     }
 
     /// Number of chunks in the file; an error if the file is not in the table.
@@ -203,6 +169,59 @@ pub fn define(path: &Path) -> io::Result<()> {
         io::read_to_string,
     )?;
     Ok(())
+}
+
+/// Calls the server-side function `func(args...)` and writes the result to `out`.
+///
+/// `-` stands for the content of `input` and `@TABLE:FILE` for a stored file, both as bytea.
+/// `@@` at the start escapes a literal `@`.
+pub fn call(
+    func: &str,
+    args: &[&OsStr],
+    mut input: impl Read,
+    out: &mut impl Write,
+) -> io::Result<()> {
+    if args.iter().filter(|arg| **arg == "-").count() > 1 {
+        return Err(io::Error::other("argument - can be given only once"));
+    }
+    let mut query = format!("select * from {}(", identifier(func)?).into_bytes();
+    for (i, arg) in args.iter().enumerate() {
+        if i > 0 {
+            query.extend(b", ");
+        }
+        match arg.as_bytes() {
+            b"-" => {
+                let mut data = Vec::new();
+                input.read_to_end(&mut data)?;
+                query.push(b'\'');
+                hex::encode(&mut query, &data);
+                query.extend(b"'::bytea");
+            }
+            [b'@', rest @ ..] if rest.starts_with(b"@") => {
+                query.extend(literal(OsStr::from_bytes(rest)));
+            }
+            [b'@', rest @ ..] => {
+                let colon = rest.iter().position(|&b| b == b':').ok_or_else(|| {
+                    let arg = arg.display();
+                    io::Error::other(format!(
+                        "{arg}: expected @TABLE:FILE (use @@ for a literal @)"
+                    ))
+                })?;
+                let table = String::from_utf8_lossy(&rest[..colon]);
+                let content = Store::new(&table)
+                    .and_then(|s| s.content(OsStr::from_bytes(&rest[colon + 1..])))
+                    .map_err(|e| at(Path::new(arg), e))?;
+                query.extend(content);
+            }
+            _ => query.extend(literal(arg)),
+        }
+    }
+    query.extend(b");\n");
+    psql::run(
+        |sql| sql.write_all(&query),
+        |mut stdout| io::copy(&mut stdout, out),
+    )?;
+    out.flush()
 }
 
 /// Decodes chunks from psql output into `file` and returns their number.

@@ -11,9 +11,10 @@ pgshell init TABLE                create the table
 pgshell put  TABLE FILE [CHUNK]   upload a file in chunks of CHUNK bytes (default 1048576)
 pgshell get  TABLE FILE OUT       download the file stored under the name FILE to OUT
 pgshell def  SQLFILE              run an SQL file with create function
-pgshell call TABLE FILE FUNC [ARG...]
-                                  call FUNC(file content as bytea, ARG...) and print the result;
-                                  an ARG of - is read from stdin and passed as bytea
+pgshell call FUNC [ARG...]        call an SQL function and print the result; ARG is one of:
+                                    -            stdin as bytea
+                                    @TABLE:FILE  stored file as bytea
+                                    VALUE        plain value (@@ for a leading @)
 
 PGSHELL_PSQL is the psql command with its arguments (default: psql), for example:
   PGSHELL_PSQL='docker exec -i pg psql -U postgres mydb'";
@@ -35,15 +36,12 @@ fn main() -> ExitCode {
             store(table).and_then(|s| s.get(file, Path::new(out)))
         }
         [cmd, file] if cmd == "def" => pgshell::define(Path::new(file)),
-        [cmd, table, file, func, ref args @ ..] if cmd == "call" => store(table).and_then(|s| {
-            s.call(
-                file,
-                &func.to_string_lossy(),
-                args,
-                io::stdin(),
-                &mut io::stdout(),
-            )
-        }),
+        [cmd, func, ref args @ ..] if cmd == "call" => pgshell::call(
+            &func.to_string_lossy(),
+            args,
+            io::stdin(),
+            &mut io::stdout(),
+        ),
         _ => {
             eprintln!("{USAGE}");
             return ExitCode::from(2);

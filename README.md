@@ -1,7 +1,7 @@
 # pgshell
 
-Stores files in a PostgreSQL table as `bytea` chunks and calls server-side
-functions on them. It is a thin wrapper around `psql` with no other runtime
+Stores files in a PostgreSQL table as `bytea` chunks and calls SQL functions, on
+those files or on any other arguments. It is a thin wrapper around `psql` with no other runtime
 dependencies.
 
 `init`, `put` and `get` use only plain `INSERT` and `SELECT`: no `COPY`, no
@@ -50,33 +50,64 @@ delete from files where name = 'photo.jpg';
 
 ## Functions
 
-A function is regular SQL. Its first parameter receives the whole file as
-`bytea`, already assembled from the chunks:
+`def` runs an SQL file in one transaction, `call` calls any SQL function:
 
 ```sql
--- head.sql
+-- add.sql
+create or replace function add(a int, b int) returns int
+  language sql as $$ select a + b $$;
+```
+
+```sh
+pgshell def  add.sql
+pgshell call add 2 3
+```
+
+Arguments are passed in order:
+
+| Argument      | What the function gets                          |
+|---------------|-------------------------------------------------|
+| `16`, `hello` | a plain value, the server picks its type        |
+| `@TABLE:FILE` | a stored file as `bytea`, assembled from chunks |
+| `-`           | stdin as `bytea`, at most once per call         |
+| `@@user`      | the plain value `@user`                         |
+
+```sql
+-- bytes.sql
 create or replace function head(data bytea, len int) returns bytea
   language sql as $$ select substr(data, 1, len) $$;
-revoke execute on function head(bytea, int) from public;
-```
-
-```sh
-pgshell def  head.sql                   # run the SQL file in one transaction
-pgshell call files photo.jpg head 16    # select * from head(<content>, '16')
-```
-
-An argument of `-` is read from stdin and passed as `bytea`. It can be used once
-per call:
-
-```sql
--- append.sql
 create or replace function append(data bytea, tail bytea) returns bytea
   language sql as $$ select data || tail $$;
+revoke execute on function head(bytea, int), append(bytea, bytea) from public;
 ```
 
 ```sh
-pgshell def append.sql
-pgshell call files photo.jpg append - < tail.bin
+pgshell def  bytes.sql
+pgshell call head @files:photo.jpg 16
+pgshell call append @files:photo.jpg - < tail.bin
+```
+
+For files too large to assemble in memory, take the file name as a plain value
+and read the chunks inside the function:
+
+```sql
+-- file_size.sql
+create or replace function file_size(file text) returns bigint
+  language plpgsql as $$
+declare
+  chunk bytea;
+  total bigint := 0;
+begin
+  for chunk in select data from files where name = file order by n loop
+    total := total + length(chunk);
+  end loop;
+  return total;
+end $$;
+```
+
+```sh
+pgshell def  file_size.sql
+pgshell call file_size photo.jpg
 ```
 
 Results are printed the way `psql` prints them: `bytea` as `\x...`, columns
@@ -86,12 +117,14 @@ separated by `|`.
 
 - PostgreSQL lets everyone execute a new function. Keep the `revoke` in the same
   file as `create function`, so that the function is never open to all.
-- The calling role needs `SELECT` on the table, because the file is assembled on
-  its behalf.
+- With `@TABLE:FILE` the calling role needs `SELECT` on the table, because the
+  file is assembled on its behalf.
 
 ## Limitations
 
-- `call` assembles the file in server memory; a `bytea` value is limited to 1 GB.
+- `@TABLE:FILE` assembles the file in server memory; a `bytea` value is limited
+  to 1 GB.
+- `call` works with functions, not procedures, and cannot pass `null`.
 - Data sent through `-` must be under 512 MB: hex doubles its size and a query
   is limited to 1 GB. The same applies to the chunk size.
 - The server must use the default `standard_conforming_strings = on` and

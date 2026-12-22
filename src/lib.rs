@@ -4,4 +4,4 @@ mod hex;
 mod psql;
 mod store;
 
-pub use store::{define, Store};
+pub use store::{call, define, Store};

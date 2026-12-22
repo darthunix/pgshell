@@ -48,17 +48,36 @@ revoke execute on function digest(bytea) from public;
 SQL
 "$pgshell" def size.sql
 "$pgshell" def fn.sql
-[ "$("$pgshell" call files big size)" = 5000001 ]
-[ "$("$pgshell" call files empty public.size)" = 0 ]
-[ "$("$pgshell" call files big digest)" = "$(openssl md5 < big | sed 's/.* //')" ]
-[ "$("$pgshell" call files "$weird" head 3 "it's")" = "\\x61000a|it's" ]
+[ "$("$pgshell" call size @files:big)" = 5000001 ]
+[ "$("$pgshell" call public.size @files:empty)" = 0 ]
+[ "$("$pgshell" call digest @files:big)" = "$(openssl md5 < big | sed 's/.* //')" ]
+[ "$("$pgshell" call head "@files:$weird" 3 "it's")" = "\\x61000a|it's" ]
 query "create role guest login; grant select on files to guest" >/dev/null
 guest=${PGSHELL_PSQL/-U postgres/-U guest}
-[ "$(PGSHELL_PSQL=$guest "$pgshell" call files big size)" = 5000001 ]
-PGSHELL_PSQL=$guest fails "$pgshell" call files big digest
-fails "$pgshell" call files nofile size
-fails "$pgshell" call files big nofunc
-fails "$pgshell" call files big 'size(null);drop table files;--'
+[ "$(PGSHELL_PSQL=$guest "$pgshell" call size @files:big)" = 5000001 ]
+PGSHELL_PSQL=$guest fails "$pgshell" call digest @files:big
+fails "$pgshell" call size @files:nofile
+fails "$pgshell" call nofunc @files:big
+fails "$pgshell" call 'size(null);drop table files;--' @files:big
+# Any SQL function, not only those over files.
+cat > any.sql <<'SQL'
+create function add(a int, b int) returns int language sql as $$ select a + b $$;
+create function echo(t text) returns text language sql as $$ select t $$;
+create function answer() returns int language sql as $$ select 42 $$;
+create function same(a bytea, b bytea) returns boolean language sql as $$ select a = b $$;
+SQL
+"$pgshell" def any.sql
+[ "$("$pgshell" call add 2 -3)" = -1 ]
+[ "$("$pgshell" call answer)" = 42 ]
+[ "$("$pgshell" call echo @@user)" = @user ]
+[ "$("$pgshell" call echo a@b:c)" = a@b:c ]
+[ "$("$pgshell" call same @files:big @public.files:big)" = t ]
+[ "$("$pgshell" call same @files:big @files:small)" = f ]
+[ "$("$pgshell" call same - @files:big < big)" = t ]
+fails "$pgshell" call echo @files
+fails "$pgshell" call size @nosuchtable:big
+fails "$pgshell" call size '@files;drop table files:big'
+
 # The - argument is read from stdin as bytea, even beyond the argument length limit.
 cat > stdin.sql <<'SQL'
 create function mix(data bytea, extra bytea, note text) returns text
@@ -66,9 +85,9 @@ create function mix(data bytea, extra bytea, note text) returns text
 SQL
 "$pgshell" def stdin.sql
 for f in empty small big; do
-  [ "$("$pgshell" call files exact mix - "it's" < "$f")" = "3000 $(openssl md5 < "$f" | sed 's/.* //') it's" ]
+  [ "$("$pgshell" call mix @files:exact - "it's" < "$f")" = "3000 $(openssl md5 < "$f" | sed 's/.* //') it's" ]
 done
-fails "$pgshell" call files exact mix - - < small
+fails "$pgshell" call mix @files:exact - - < small
 
 # An error in the middle of an SQL file rolls back all of it.
 echo 'create function half(data bytea) returns int language sql as $$ select 1 $$; oops;' > bad.sql
