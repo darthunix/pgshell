@@ -1,11 +1,11 @@
 # pgshell
 
-Stores files in a PostgreSQL table as `bytea` chunks and calls SQL functions, on
-those files or on any other arguments. It is a thin wrapper around `psql` with no other runtime
-dependencies.
+Copies files to and from a PostgreSQL server, runs programs there and calls SQL functions,
+all through `psql`. It is a thin wrapper around it with no other runtime dependencies.
 
-`init`, `put` and `get` use only plain `INSERT` and `SELECT`: no `COPY`, no
-cursors.
+Data travels in chunks through a table with plain `INSERT` and `SELECT`: the client uses no
+`COPY` and no cursors, so any channel that carries psql input and output will do. On the
+server, `COPY ... FROM/TO PROGRAM` moves it between the table and files or programs.
 
 ## Build
 
@@ -30,27 +30,49 @@ Any program that reads psql input from stdin and prints psql output to stdout wi
 do. Its exit code is not trusted alone: `pgshell` also checks that every statement
 succeeded and the transaction was committed.
 
-## Files
+## Setup
 
 ```sh
-pgshell init files                      # create the table
-pgshell put  files photo.jpg 65536      # upload in 64 KiB chunks (default 1 MiB)
-pgshell get  files photo.jpg copy.jpg   # download
+pgshell init
 ```
 
-- The path passed to `put` becomes the file name: `a/x` and `./a/x` are
-  different files.
-- Nothing is overwritten: `put` fails if the name is already stored, `get` fails
-  if the output file exists.
-- `put` runs in one transaction, so a failed upload leaves nothing behind.
-- `get` writes to `OUT.part` and renames it on success. After an interrupted
-  `get`, remove the leftover `OUT.part` by hand.
+creates the table `pgshell_buffer` and the server-side functions
+([`script/tools.sql`](script/tools.sql)) in the current schema. Run it once per database and
+again after every update of `pgshell`.
 
-The table is ordinary, so list and delete files with SQL:
+The server needs `perl`. The calling role needs:
+
+- to be a superuser or a member of `pg_execute_server_program`. This lets it run any program
+  as the server's OS user, so grant it only to roles you trust;
+- `select, insert, delete` on `pgshell_buffer`, if another role ran `init`. A role with
+  `select` on it can see the data of others while it is in transit.
+
+## Files and programs
+
+```sh
+pgshell upload   photo.jpg /srv/photo.jpg    # to the server
+pgshell download /srv/photo.jpg copy.jpg     # from the server
+pgshell run      'ls -l /srv'                # run a shell command there
+pgshell run      'tar tz' - < archive.tgz    # - passes stdin to it
+```
+
+- Paths on the server are best absolute: others are relative to its data directory.
+- `upload` overwrites the file on the server, but only touches it once all the data has
+  arrived. `download` fails if the local file exists.
+- `download` writes to `LOCAL.part` and renames it on success. After an interrupted
+  `download`, remove the leftover `LOCAL.part` by hand.
+- `run` prints the output after the command has finished, and fails if it exits non-zero. Its
+  standard error goes to the server log; add `2>&1` to see it.
+
+`PGSHELL_CHUNK` sets the number of bytes sent or received per query, 131072 by default.
+Larger chunks are faster. In a query and its output the data takes twice as much space, so
+lower the value if your channel limits their size.
+
+An interrupted `download` or `run` may leave its data in the buffer. When no transfer is in
+progress, clean it with:
 
 ```sql
-select name, count(*) as chunks, sum(length(data)) as bytes from files group by name;
-delete from files where name = 'photo.jpg';
+truncate pgshell_buffer;
 ```
 
 ## Functions
@@ -68,97 +90,48 @@ pgshell def  add.sql
 pgshell call add 2 3
 ```
 
-Arguments are passed in order:
+Arguments are passed in order as plain values, and the server picks their types. The argument
+`-` stands for stdin as `bytea` and can be given once per call.
 
-| Argument      | What the function gets                          |
-|---------------|-------------------------------------------------|
-| `16`, `hello` | a plain value, the server picks its type        |
-| `@TABLE:FILE` | a stored file as `bytea`, assembled from chunks |
-| `-`           | stdin as `bytea`, at most once per call         |
-| `@@user`      | the plain value `@user`                         |
+A single `bytea` result is written as its raw bytes. Other results are printed the way `psql`
+prints them: columns separated by `|`, and `bytea` among several columns or rows as `\x...`.
+A text result that itself looks like `\x41` is taken for `bytea` and decoded too.
 
-`script/tools.sql` ships three such functions that move data between the
-database and the server with `COPY ... FROM/TO PROGRAM`, which runs on the
-server and so works even where COPY to the client does not:
+PostgreSQL lets everyone execute a new function. To restrict it, keep the `revoke` in the same
+file as `create function`, so that the function is never open to all.
 
-```sh
-pgshell def script/tools.sql
-
-# a stored file (assembled from its chunks) to a file on the server
-pgshell call upload /srv/photo.jpg @files:photo.jpg
-
-# a local file straight to the server, without storing it first
-cat report.pdf | pgshell call upload /srv/report.pdf -
-
-# a server file back out, rebuilt byte for byte
-pgshell call download /srv/photo.jpg > photo.jpg
-
-# run a program on the server, feeding it a stored file as stdin
-pgshell call run 'tar tz' @files:archive.tgz
-```
-
-`run` and `download` return `bytea`. `call` writes a single `bytea` result as
-its raw bytes (a program's output reads as text, a file comes back whole); any
-other result prints as text. In SQL you can wrap the result yourself:
+`init` also installs `upload(path, data)`, `download(path)` and `run(command, input)` for use
+in SQL. They work on whole `bytea` values:
 
 ```sql
 select convert_from(run('uname -a'), 'UTF8');
 select upload('/srv/photo.jpg.gz', run('gzip -9', download('/srv/photo.jpg')));
 ```
 
-They need `perl` and the `pg_execute_server_program` role on the server; read the
-header of `script/tools.sql` before granting it.
-
-For files too large to assemble in memory, take the file name as a plain value
-and read the chunks inside the function:
-
-```sql
--- file_size.sql
-create or replace function file_size(file text) returns bigint
-  language plpgsql as $$
-declare
-  chunk bytea;
-  total bigint := 0;
-begin
-  for chunk in select data from files where name = file order by n loop
-    total := total + length(chunk);
-  end loop;
-  return total;
-end $$;
-```
-
-```sh
-pgshell def  file_size.sql
-pgshell call file_size photo.jpg
-```
-
-Apart from a single `bytea`, results are printed the way `psql` prints them: columns
-separated by `|`, and `bytea` among several columns or rows as `\x...`. A text result
-that itself looks like `\x41` is taken for `bytea` and decoded too.
-
-### Permissions
-
-- PostgreSQL lets everyone execute a new function. Keep the `revoke` in the same
-  file as `create function`, so that the function is never open to all.
-- With `@TABLE:FILE` the calling role needs `SELECT` on the table, because the
-  file is assembled on its behalf.
-- The `script/tools.sql` functions run `COPY ... PROGRAM`, so the calling role
-  needs the `pg_execute_server_program` role (grant it only to trusted roles).
-
 ## Limitations
 
-- `@TABLE:FILE` assembles the file in server memory; a `bytea` value is limited
-  to 1 GB.
-- `call` works with functions, not procedures, and cannot pass `null` or
-  a plain `-`.
-- Data sent through `-` must be under 512 MB: hex doubles its size and a query
-  is limited to 1 GB. The same applies to the chunk size.
-- File content is part of the query text, so it can end up in the server log if
-  the server logs statements.
-- Small chunks are slow, because every chunk is a separate query.
-- `upload`, `download` and `run` (in `script/tools.sql`) pass the whole content
-  through memory and need `perl` on the server; `run` sends the program's
-  standard error to the server log, not to the caller.
+- `call` works with functions, not procedures, and cannot pass `null` or a plain `-`.
+- Data sent through `call` with `-` must be under 512 MB: hex doubles its size and a query is
+  limited to 1 GB. The same applies to the chunk size and to the SQL functions `upload`,
+  `download` and `run`, which hold the data in memory. The commands of the same names have
+  no such limits.
+- The server writes a file, or runs a command, in a single query, which must fit into
+  `statement_timeout`.
+- Data is part of the query text, so it can end up in the server log if the server logs
+  statements.
+- If a command given to `run` with `-` has a syntax error, a copy of its input stays among the
+  server's temporary files.
+
+## Upgrading from put and get
+
+Earlier versions stored files in tables with `put` and `get`. This version does not read
+them: fetch the files with the old version first, or write them to the server's disk after
+`pgshell init`:
+
+```sql
+select upload('/srv/photo.jpg', string_agg(data, '' order by n))
+from files where name = 'photo.jpg';
+```
 
 ## Tests
 
@@ -167,4 +140,4 @@ cargo test
 ```
 
 The tests start a temporary PostgreSQL cluster and need `initdb`, `pg_ctl` and
-`psql` in `PATH`.
+`psql` in `PATH`, and `perl`.

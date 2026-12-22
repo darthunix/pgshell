@@ -28,6 +28,16 @@ set local standard_conforming_strings = on;
 set local bytea_output = hex;
 ";
 
+/// An id that no other run uses, safe inside an SQL literal.
+pub fn unique_id() -> String {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH);
+    format!(
+        "{}-{}",
+        std::process::id(),
+        now.unwrap_or_default().as_nanos()
+    )
+}
+
 /// Runs the SQL from `script` in one transaction and passes the output to `on_line`,
 /// line by line with line endings.
 ///
@@ -38,12 +48,7 @@ pub fn run(
     script: impl FnOnce(&mut dyn Write) -> io::Result<()> + Send,
     mut on_line: impl FnMut(&[u8]) -> io::Result<()>,
 ) -> io::Result<()> {
-    let now = SystemTime::now().duration_since(UNIX_EPOCH);
-    let id = format!(
-        "{}-{}",
-        std::process::id(),
-        now.unwrap_or_default().as_nanos()
-    );
+    let id = unique_id();
     let marks = [
         format!("pgshell-start-{id}"),
         format!("pgshell-done-{id}"),

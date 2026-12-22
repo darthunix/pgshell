@@ -1,49 +1,51 @@
-//! Stores files in a table as bytea chunks, using psql and plain INSERT/SELECT.
+//! Moves files to and from a PostgreSQL server and runs programs there, using only psql.
 
+mod commands;
 mod hex;
 mod psql;
-mod store;
 
 use std::ffi::{OsStr, OsString};
 use std::io;
-use std::num::NonZeroU64;
+use std::num::NonZeroU32;
 use std::path::Path;
 use std::process::ExitCode;
 
-use store::Store;
-
 const USAGE: &str = "\
-pgshell init TABLE                create the table
-pgshell put  TABLE FILE [CHUNK]   upload a file in chunks of CHUNK bytes (default 1048576)
-pgshell get  TABLE FILE OUT       download the file stored under the name FILE to OUT
-pgshell def  SQLFILE              run an SQL file with create function
-pgshell call FUNC [ARG...]        call an SQL function and print its result; a single bytea
-                                  result is written as its raw bytes. ARG is one of:
-                                    -            stdin as bytea
-                                    @TABLE:FILE  stored file as bytea
-                                    VALUE        plain value (@@ for a leading @)
+pgshell init                    install the server side; repeat after an update of pgshell
+pgshell upload   LOCAL REMOTE   copy a local file to the server, overwriting REMOTE
+pgshell download REMOTE LOCAL   copy a file from the server
+pgshell run      COMMAND [-]    run a shell command on the server and print its output;
+                                with - it gets stdin
+pgshell def      SQLFILE        run an SQL file, e.g. with create function
+pgshell call     FUNC [ARG...]  call an SQL function and print its result; a single bytea
+                                result is written as its raw bytes, the ARG - is stdin
+                                as bytea
 
 PGSHELL_PSQL is the psql command with its arguments (default: psql -X), for example:
-  PGSHELL_PSQL='docker exec -i pg psql -X -U postgres mydb'";
+  PGSHELL_PSQL='docker exec -i pg psql -X -U postgres mydb'
+PGSHELL_CHUNK is the number of bytes sent or received per query (default: 131072)";
 
-const DEFAULT_CHUNK: NonZeroU64 = NonZeroU64::new(1 << 20).unwrap();
+const DEFAULT_CHUNK: NonZeroU32 = NonZeroU32::new(128 << 10).unwrap();
 
 fn main() -> ExitCode {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     let args: Vec<&OsStr> = args.iter().map(OsString::as_os_str).collect();
     let result = match args[..] {
-        [cmd, table] if cmd == "init" => store(table).and_then(|s| s.init()),
-        [cmd, table, file] if cmd == "put" => {
-            store(table).and_then(|s| s.put(Path::new(file), DEFAULT_CHUNK))
+        [cmd] if cmd == "init" => commands::init(),
+        [cmd, local, remote] if cmd == "upload" => {
+            chunk().and_then(|c| commands::upload(Path::new(local), remote, c))
         }
-        [cmd, table, file, size] if cmd == "put" => {
-            store(table).and_then(|s| s.put(Path::new(file), chunk(size)?))
+        [cmd, remote, local] if cmd == "download" => {
+            chunk().and_then(|c| commands::download(remote, Path::new(local), c))
         }
-        [cmd, table, file, out] if cmd == "get" => {
-            store(table).and_then(|s| s.get(file, Path::new(out)))
+        [cmd, command] if cmd == "run" => chunk().and_then(|c| commands::run(command, false, c)),
+        [cmd, command, input] if cmd == "run" && input == "-" => {
+            chunk().and_then(|c| commands::run(command, true, c))
         }
-        [cmd, file] if cmd == "def" => store::define(Path::new(file)),
-        [cmd, func, ref args @ ..] if cmd == "call" => store::call(&func.to_string_lossy(), args),
+        [cmd, file] if cmd == "def" => commands::define(Path::new(file)),
+        [cmd, func, ref args @ ..] if cmd == "call" => {
+            commands::call(&func.to_string_lossy(), args)
+        }
         _ => {
             eprintln!("{USAGE}");
             return ExitCode::from(2);
@@ -58,12 +60,11 @@ fn main() -> ExitCode {
     }
 }
 
-fn store(table: &OsStr) -> io::Result<Store> {
-    Store::new(&table.to_string_lossy())
-}
-
-fn chunk(size: &OsStr) -> io::Result<NonZeroU64> {
+fn chunk() -> io::Result<NonZeroU32> {
+    let Some(size) = std::env::var_os("PGSHELL_CHUNK") else {
+        return Ok(DEFAULT_CHUNK);
+    };
     let size = size.to_string_lossy();
     size.parse()
-        .map_err(|_| io::Error::other(format!("chunk size must be a positive integer: {size}")))
+        .map_err(|_| io::Error::other(format!("PGSHELL_CHUNK must be a positive integer: {size}")))
 }

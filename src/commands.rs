@@ -1,0 +1,265 @@
+//! The commands. Files travel through the table pgshell_buffer, see script/tools.sql.
+
+use std::ffi::OsStr;
+use std::fs::{self, File};
+use std::io::{self, Read, Write};
+use std::num::NonZeroU32;
+use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
+
+use crate::{hex, psql};
+
+/// Installs the buffer table and the server-side functions, or updates the functions.
+pub fn init() -> io::Result<()> {
+    psql::query(|sql| sql.write_all(include_bytes!("../script/tools.sql")))?;
+    Ok(())
+}
+
+/// Copies the local file `path` to the server file `remote`, which is overwritten.
+pub fn upload(path: &Path, remote: &OsStr, chunk: NonZeroU32) -> io::Result<()> {
+    let file = File::open(path).map_err(|e| at(path, e))?;
+    let id = psql::unique_id();
+    psql::query(|sql| {
+        send(sql, &id, file, path, chunk)?;
+        sql.write_all(&function("pgshell_write", &id, remote, ""))
+    })?;
+    Ok(())
+}
+
+/// Copies the server file `remote` to `out`. An existing `out` is not overwritten.
+pub fn download(remote: &OsStr, out: &Path, chunk: NonZeroU32) -> io::Result<()> {
+    if out.symlink_metadata().is_ok() {
+        return Err(io::Error::other(format!(
+            "{} already exists",
+            out.display()
+        )));
+    }
+    let mut part = out.as_os_str().to_owned();
+    part.push(".part");
+    let part = Path::new(&part);
+    let file = File::create_new(part).map_err(|e| at(part, e))?;
+    let id = psql::unique_id();
+    let read = function("pgshell_read", &id, remote, &format!(", {chunk}"));
+    fetch(&id, file, |sql| sql.write_all(&read))
+        .and_then(|()| fs::rename(part, out))
+        .map_err(|e| {
+            let _ = fs::remove_file(part);
+            at(out, e)
+        })
+}
+
+/// Runs a shell command on the server and writes its output to stdout. With `input`,
+/// the command gets our stdin.
+pub fn run(command: &OsStr, input: bool, chunk: NonZeroU32) -> io::Result<()> {
+    let id = psql::unique_id();
+    fetch(&id, io::stdout(), |sql| {
+        if input {
+            send(sql, &id, io::stdin(), Path::new("stdin"), chunk)?;
+        }
+        sql.write_all(&function(
+            "pgshell_run",
+            &id,
+            command,
+            &format!(", {chunk}"),
+        ))
+    })
+}
+
+/// A call of one of our functions that work on the buffer.
+fn function(func: &str, id: &str, arg: &OsStr, tail: &str) -> Vec<u8> {
+    let mut sql = format!("select {func}('{id}', ").into_bytes();
+    sql.extend(literal(arg));
+    sql.extend(format!("{tail});\n").as_bytes());
+    sql
+}
+
+/// Writes inserts that put `input` into the buffer; `name` is for error messages.
+fn send(
+    sql: &mut dyn Write,
+    id: &str,
+    mut input: impl Read,
+    name: &Path,
+    chunk: NonZeroU32,
+) -> io::Result<()> {
+    let (mut data, mut insert) = (Vec::new(), Vec::new());
+    for n in 0.. {
+        data.clear();
+        (&mut input)
+            .take(chunk.get().into())
+            .read_to_end(&mut data)
+            .map_err(|e| at(name, e))?;
+        if data.is_empty() {
+            break;
+        }
+        insert.clear();
+        write!(insert, "insert into pgshell_buffer values ('{id}', {n}, '")?;
+        hex::encode(&mut insert, &data);
+        insert.extend(b"');\n");
+        sql.write_all(&insert)?;
+    }
+    Ok(())
+}
+
+/// Runs `fill`, which puts data into the buffer and returns the number of chunks, then
+/// moves them to `out`. The number must be known before the queries for the chunks are
+/// written, and a wrapper may read all its input before it answers, hence two sessions.
+fn fetch(
+    id: &str,
+    mut out: impl Write,
+    fill: impl FnOnce(&mut dyn Write) -> io::Result<()> + Send,
+) -> io::Result<()> {
+    let count = psql::query(fill)?;
+    let count = String::from_utf8_lossy(&count);
+    let count: u64 = count
+        .trim()
+        .parse()
+        .map_err(|_| io::Error::other(format!("psql returned an invalid chunk count: {count}")))?;
+    let delete = format!("delete from pgshell_buffer where id = '{id}';\n");
+    let (mut data, mut received) = (Vec::new(), 0);
+    // One query per chunk: psql would buffer a combined result in memory.
+    // The length after the data reveals output cut short on the way.
+    let result = psql::run(
+        |sql| {
+            for n in 0..count {
+                writeln!(
+                    sql,
+                    "select data, length(data) from pgshell_buffer where id = '{id}' and n = {n};"
+                )?;
+            }
+            sql.write_all(delete.as_bytes())
+        },
+        |line| {
+            let line = line.trim_ascii();
+            if line.is_empty() {
+                return Ok(());
+            }
+            data.clear();
+            decode_chunk(&mut data, line)?;
+            received += 1;
+            out.write_all(&data)
+        },
+    );
+    if result.is_err() {
+        // The first session has committed the chunks, so they would stay in the table.
+        let _ = psql::query(|sql| sql.write_all(delete.as_bytes()));
+    }
+    result?;
+    if received != count {
+        return Err(io::Error::other(format!(
+            "received {received} of {count} chunks"
+        )));
+    }
+    out.flush()
+}
+
+/// Runs an SQL file (e.g. with `create function`) in a single transaction.
+pub fn define(path: &Path) -> io::Result<()> {
+    let mut file = File::open(path).map_err(|e| at(path, e))?;
+    psql::query(|sql| {
+        io::copy(&mut file, sql)?;
+        // The semicolon covers files that do not end with one.
+        sql.write_all(b"\n;\n")
+    })?;
+    Ok(())
+}
+
+/// Calls the server-side function `func(args...)` and writes the result to stdout.
+///
+/// The argument `-` stands for the content of stdin as bytea.
+///
+/// A single `bytea` result, which psql prints as `\x`-hex, is written out as its raw bytes;
+/// any other result (text, a number, several columns) is not valid `\x`-hex and is written
+/// verbatim. So a program's output reads as text and a file is rebuilt without a flag.
+pub fn call(func: &str, args: &[&OsStr]) -> io::Result<()> {
+    if args.iter().filter(|arg| **arg == "-").count() > 1 {
+        return Err(io::Error::other("argument - can be given only once"));
+    }
+    let mut query = format!("select * from {}(", identifier(func)?).into_bytes();
+    for (i, arg) in args.iter().enumerate() {
+        if i > 0 {
+            query.extend(b", ");
+        }
+        match arg.as_bytes() {
+            b"-" => {
+                let mut data = Vec::new();
+                io::stdin().read_to_end(&mut data)?;
+                query.push(b'\'');
+                hex::encode(&mut query, &data);
+                query.extend(b"'::bytea");
+            }
+            _ => query.extend(literal(arg)),
+        }
+    }
+    query.extend(b");\n");
+    let output = psql::query(|sql| sql.write_all(&query))?;
+    let (mut bytes, mut out) = (Vec::new(), io::stdout());
+    if hex::decode(&mut bytes, output.trim_ascii()).is_ok() {
+        out.write_all(&bytes)?;
+    } else {
+        out.write_all(&output)?;
+    }
+    out.flush()
+}
+
+/// Decodes an output line `\x<hex>|<length>` and appends the bytes to `out`.
+fn decode_chunk(out: &mut Vec<u8>, line: &[u8]) -> io::Result<()> {
+    let bad = || {
+        let line = String::from_utf8_lossy(&line[..line.len().min(200)]);
+        io::Error::other(format!(
+            "expected a chunk of the file, psql returned: {line}"
+        ))
+    };
+    let bar = line.iter().position(|&b| b == b'|').ok_or_else(bad)?;
+    hex::decode(out, &line[..bar]).map_err(|_| bad())?;
+    if line[bar + 1..] != *out.len().to_string().as_bytes() {
+        return Err(bad());
+    }
+    Ok(())
+}
+
+/// A function name is inserted into SQL verbatim, so only simple identifiers
+/// are allowed: `name` or `schema.name`.
+fn identifier(s: &str) -> io::Result<&str> {
+    let simple = |s: &str| {
+        !s.is_empty()
+            && !s.starts_with(|c: char| c.is_ascii_digit())
+            && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    };
+    if s.split('.').count() > 2 || !s.split('.').all(simple) {
+        return Err(io::Error::other(format!("invalid name: {s}")));
+    }
+    Ok(s)
+}
+
+/// An SQL string literal; relies on standard_conforming_strings, which psql::run turns on.
+fn literal(s: &OsStr) -> Vec<u8> {
+    let mut out = vec![b'\''];
+    for &b in s.as_bytes() {
+        if b == b'\'' {
+            out.push(b'\'');
+        }
+        out.push(b);
+    }
+    out.push(b'\'');
+    out
+}
+
+fn at(path: &Path, e: io::Error) -> io::Error {
+    io::Error::new(e.kind(), format!("{}: {e}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cut_chunk_is_rejected() {
+        let mut data = Vec::new();
+        decode_chunk(&mut data, b"\\x0102|2").unwrap();
+        assert_eq!(data, [1, 2]);
+        decode_chunk(&mut Vec::new(), b"\\x|0").unwrap();
+        for line in [&b"\\x01"[..], b"\\x01|2", b"\\x0102|", b"ERROR:  oops"] {
+            assert!(decode_chunk(&mut Vec::new(), line).is_err());
+        }
+    }
+}
