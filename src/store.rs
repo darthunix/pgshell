@@ -169,20 +169,15 @@ pub fn define(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Calls the server-side function `func(args...)` and writes the result to `out`.
+/// Calls the server-side function `func(args...)` and writes the result to stdout.
 ///
-/// `-` stands for the content of `input` and `@TABLE:FILE` for a stored file, both as bytea.
+/// `-` stands for the content of stdin and `@TABLE:FILE` for a stored file, both as bytea.
 /// `@@` at the start escapes a literal `@`.
 ///
 /// A single `bytea` result, which psql prints as `\x`-hex, is written out as its raw bytes;
 /// any other result (text, a number, several columns) is not valid `\x`-hex and is written
 /// verbatim. So `run` and `download` read as text or rebuild a file without a flag.
-pub fn call(
-    func: &str,
-    args: &[&OsStr],
-    mut input: impl Read,
-    out: &mut impl Write,
-) -> io::Result<()> {
+pub fn call(func: &str, args: &[&OsStr]) -> io::Result<()> {
     if args.iter().filter(|arg| **arg == "-").count() > 1 {
         return Err(io::Error::other("argument - can be given only once"));
     }
@@ -194,7 +189,7 @@ pub fn call(
         match arg.as_bytes() {
             b"-" => {
                 let mut data = Vec::new();
-                input.read_to_end(&mut data)?;
+                io::stdin().read_to_end(&mut data)?;
                 query.push(b'\'');
                 hex::encode(&mut query, &data);
                 query.extend(b"'::bytea");
@@ -220,7 +215,7 @@ pub fn call(
     }
     query.extend(b");\n");
     let output = psql::query(|sql| sql.write_all(&query))?;
-    let mut bytes = Vec::new();
+    let (mut bytes, mut out) = (Vec::new(), io::stdout());
     if hex::decode(&mut bytes, output.trim_ascii()).is_ok() {
         out.write_all(&bytes)?;
     } else {

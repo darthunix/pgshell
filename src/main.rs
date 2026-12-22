@@ -1,10 +1,16 @@
+//! Stores files in a table as bytea chunks, using psql and plain INSERT/SELECT.
+
+mod hex;
+mod psql;
+mod store;
+
 use std::ffi::{OsStr, OsString};
 use std::io;
 use std::num::NonZeroU64;
 use std::path::Path;
 use std::process::ExitCode;
 
-use pgshell::Store;
+use store::Store;
 
 const USAGE: &str = "\
 pgshell init TABLE                create the table
@@ -36,13 +42,8 @@ fn main() -> ExitCode {
         [cmd, table, file, out] if cmd == "get" => {
             store(table).and_then(|s| s.get(file, Path::new(out)))
         }
-        [cmd, file] if cmd == "def" => pgshell::define(Path::new(file)),
-        [cmd, func, ref args @ ..] if cmd == "call" => pgshell::call(
-            &func.to_string_lossy(),
-            args,
-            io::stdin(),
-            &mut io::stdout(),
-        ),
+        [cmd, file] if cmd == "def" => store::define(Path::new(file)),
+        [cmd, func, ref args @ ..] if cmd == "call" => store::call(&func.to_string_lossy(), args),
         _ => {
             eprintln!("{USAGE}");
             return ExitCode::from(2);

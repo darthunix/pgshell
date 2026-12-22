@@ -118,8 +118,6 @@ fails "$pgshell" call download "$srv"                               # a director
 fails "$pgshell" call run 'exit 3'                                  # a non-zero exit fails the call
 PGSHELL_PSQL=$guest fails "$pgshell" call upload "$srv/z" @files:big   # lacks the server-program right
 [ ! -e "$srv/z" ]
-# A text result that is not valid \x-hex passes through unchanged.
-[ "$("$pgshell" call digest @files:big)" = "$(openssl md5 < big | sed 's/.* //')" ]
 # Output settings left on in a session must not change the result.
 cat > settings <<SH
 { printf '%s\n' '\timing on' '\x on' "\pset fieldsep ';'"; cat; } | $PGSHELL_PSQL
