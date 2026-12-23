@@ -11,7 +11,17 @@ use crate::{base64, hex, psql};
 
 /// Installs the buffer table and the server-side functions, or updates the functions.
 pub fn init() -> io::Result<()> {
-    psql::query(|sql| sql.write_all(include_bytes!("../script/tools.sql")))?;
+    // On one line: a wrapper may wait for an answer to each, and with hundreds of them the
+    // server would end the transaction as idle.
+    let mut script =
+        b"\\set SHOW_CONTEXT never\ndo $$ begin execute convert_from(decode('".to_vec();
+    base64::encode(&mut script, include_bytes!("../script/tools.sql"));
+    // The error of the server would hold the whole script.
+    script.extend(
+        b"', 'base64'), 'UTF8'); exception when others then \
+          raise exception using errcode = sqlstate, message = sqlerrm; end $$;\n",
+    );
+    psql::query(|sql| sql.write_all(&script))?;
     Ok(())
 }
 

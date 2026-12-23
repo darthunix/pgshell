@@ -223,6 +223,8 @@ errors() {
   guest=${PGSHELL_PSQL/-U postgres/-U guest}
   mkdir somedir
   PGSHELL_PSQL=$guest fails "$pgshell" upload ../small "$PWD/z"   # lacks the server-program right
+  PGSHELL_PSQL=$guest fails "$pgshell" init
+  [ "$(PGSHELL_PSQL=$guest "$pgshell" init 2>&1 | wc -l | tr -dc 0-9)" -le 3 ]   # not the whole script
   fails "$pgshell" upload nofile "$PWD/z"
   fails "$pgshell" upload somedir "$PWD/z"              # read error
   for size in 0 -1 x ''; do PGSHELL_CHUNK=$size fails "$pgshell" upload ../small "$PWD/z"; done
@@ -322,6 +324,17 @@ EOF
     # The server's error is shown even though the client put it in its output.
     message=$("$pgshell" call nofunc 2>&1 || true)
     [[ $message == *'function nofunc() does not exist'* ]]
+  )
+  # A client that sends a line only after the answer to the one before, to a server that
+  # does not let a transaction wait for long.
+  cat > lines <<EOF
+while IFS= read -r line; do sleep 0.02; printf '%s\n' "\$line"; done | $PGSHELL_PSQL
+EOF
+  (
+    export PGSHELL_PSQL="bash '$PWD/lines'" PGOPTIONS='-c idle_in_transaction_session_timeout=2s'
+    "$pgshell" init
+    code=0; "$pgshell" stream 'cat; exit 3' < ../exact > out || code=$?
+    [ $code = 3 ]; cmp ../exact out; rm out
   )
   # A session left inside a transaction, open or failed, by an interrupted run.
   for left in "insert into pgshell_buffer values ('left', 0, '');" 'select 1/0;'; do
