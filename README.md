@@ -109,13 +109,6 @@ It is not a terminal on the server:
 In a query and its output the data is in base64 and takes a third more space, so by default a
 query fits into 64 KiB, a limit some channels have. Without such a limit, larger chunks are faster.
 
-An interrupted `download` or `run` may leave its data in the buffer. When no transfer is in
-progress, clean it with:
-
-```sql
-truncate pgshell_buffer;
-```
-
 ## Functions
 
 `def` runs an SQL file in one transaction, `call` calls any SQL function:
@@ -147,6 +140,43 @@ in SQL. They work on whole `bytea` values:
 ```sql
 select convert_from(run('uname -a'), 'UTF8');
 select upload('/srv/photo.jpg.gz', run('gzip -9', download('/srv/photo.jpg')));
+```
+
+## The buffer table
+
+`init` creates one table, `pgshell_buffer`, and functions; nothing else is stored in the
+database. All data goes through this table:
+
+| Column | Content |
+|---|---|
+| `id` | the transfer: the client's process id and start time in nanoseconds |
+| `n` | the number of the chunk, from 0 |
+| `data` | the chunk, `PGSHELL_CHUNK` bytes at most |
+
+Every transfer deletes its rows at the end, so normally the table is empty. It is unlogged: it
+adds nothing to the WAL, is not replicated and is emptied after a crash of the server.
+
+Rows stay if a `download` or `run` is interrupted. This shows what is in the table and since
+when; transfers in progress are there too:
+
+```sql
+select id, to_timestamp(split_part(id, '-', 2)::numeric / 1e9) as started,
+       count(*) as chunks, pg_size_pretty(sum(length(data))) as size
+from pgshell_buffer group by id order by started;
+```
+
+Deleted rows keep their space on disk until a vacuum, so the table grows with use even when it
+is empty, above all where autovacuum does not process user tables. Its size:
+
+```sql
+select pg_size_pretty(pg_total_relation_size('pgshell_buffer'));
+```
+
+This removes the leftovers and gives the space back. Run it as the owner of the table and only
+when no transfer is in progress, as it would lose its data:
+
+```sql
+truncate pgshell_buffer;
 ```
 
 ## Limitations
