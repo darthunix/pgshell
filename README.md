@@ -64,9 +64,9 @@ pgshell run      'tar tz' - < archive.tgz    # - passes stdin to it
 - `run` prints the output after the command has finished, and fails if it exits non-zero. Its
   standard error goes to the server log; add `2>&1` to see it.
 
-`PGSHELL_CHUNK` sets the number of bytes sent or received per query, 32000 by default.
-In a query and its output the data takes twice as much space, so by default a query fits into
-64 KiB, a limit some channels have. Without such a limit, larger chunks are faster.
+`PGSHELL_CHUNK` sets the number of bytes sent or received per query, 48000 by default.
+In a query and its output the data is in base64 and takes a third more space, so by default a
+query fits into 64 KiB, a limit some channels have. Without such a limit, larger chunks are faster.
 
 An interrupted `download` or `run` may leave its data in the buffer. When no transfer is in
 progress, clean it with:
@@ -111,10 +111,10 @@ select upload('/srv/photo.jpg.gz', run('gzip -9', download('/srv/photo.jpg')));
 ## Limitations
 
 - `call` works with functions, not procedures, and cannot pass `null` or a plain `-`.
-- Data sent through `call` with `-` must be under 512 MB: hex doubles its size and a query is
-  limited to 1 GB. The same applies to the chunk size and to the SQL functions `upload`,
-  `download` and `run`, which hold the data in memory. The commands of the same names have
-  no such limits.
+- The result of `call`, the chunk size and the data of the SQL functions `upload`, `download`
+  and `run` must be under 512 MB: they are held in memory in hex, which doubles their size,
+  and a value is limited to 1 GB. Data sent through `call` with `-` is in base64, so its own
+  limit is about 750 MB. The commands `upload`, `download` and `run` have no such limits.
 - The server writes a file, or runs a command, in a single query, which must fit into
   `statement_timeout`.
 - Data is part of the query text, so it can end up in the server log if the server logs

@@ -7,7 +7,7 @@ use std::num::NonZeroU32;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
-use crate::{hex, psql};
+use crate::{base64, hex, psql};
 
 /// Installs the buffer table and the server-side functions, or updates the functions.
 pub fn init() -> io::Result<()> {
@@ -102,9 +102,12 @@ fn send(
         }
         size += data.len();
         insert.clear();
-        write!(insert, "insert into pgshell_buffer select '{id}', {n}, '")?;
-        hex::encode(&mut insert, &data);
-        writeln!(insert, "'::bytea where {};", psql::SAME_SESSION)?;
+        write!(
+            insert,
+            "insert into pgshell_buffer select '{id}', {n}, decode('"
+        )?;
+        base64::encode(&mut insert, &data);
+        writeln!(insert, "', 'base64') where {};", psql::SAME_SESSION)?;
         sql.write_all(&insert)?;
     }
     Ok(size)
@@ -121,7 +124,11 @@ fn fetch(
 ) -> io::Result<()> {
     // One query per chunk: psql would buffer a combined result in memory.
     // The length after the data reveals output cut short on the way.
-    let select = format!("select data, length(data) from pgshell_buffer where id = '{id}' and n =");
+    // The server breaks base64 into lines, but a chunk must stay on one.
+    let select = format!(
+        "select replace(encode(data, 'base64'), chr(10), ''), length(data) \
+         from pgshell_buffer where id = '{id}' and n ="
+    );
     let delete = format!("delete from pgshell_buffer where id = '{id}'");
     let output = psql::query(|sql| {
         fill(sql)?;
@@ -206,9 +213,9 @@ pub fn call(func: &str, args: &[&OsStr]) -> io::Result<()> {
             b"-" => {
                 let mut data = Vec::new();
                 io::stdin().read_to_end(&mut data)?;
-                query.push(b'\'');
-                hex::encode(&mut query, &data);
-                query.extend(b"'::bytea");
+                query.extend(b"decode('");
+                base64::encode(&mut query, &data);
+                query.extend(b"', 'base64')");
             }
             _ => query.extend(literal(arg)),
         }
@@ -224,7 +231,7 @@ pub fn call(func: &str, args: &[&OsStr]) -> io::Result<()> {
     out.flush()
 }
 
-/// Decodes an output line `\x<hex>|<length>` and appends the bytes to `out`.
+/// Decodes an output line `<base64>|<length>` and appends the bytes to `out`.
 fn decode_chunk(out: &mut Vec<u8>, line: &[u8]) -> io::Result<()> {
     let bad = || {
         let line = String::from_utf8_lossy(&line[..line.len().min(200)]);
@@ -233,7 +240,7 @@ fn decode_chunk(out: &mut Vec<u8>, line: &[u8]) -> io::Result<()> {
         ))
     };
     let bar = line.iter().position(|&b| b == b'|').ok_or_else(bad)?;
-    hex::decode(out, &line[..bar]).map_err(|_| bad())?;
+    base64::decode(out, &line[..bar]).map_err(|_| bad())?;
     if line[bar + 1..] != *out.len().to_string().as_bytes() {
         return Err(bad());
     }
@@ -278,10 +285,10 @@ mod tests {
     #[test]
     fn cut_chunk_is_rejected() {
         let mut data = Vec::new();
-        decode_chunk(&mut data, b"\\x0102|2").unwrap();
+        decode_chunk(&mut data, b"AQI=|2").unwrap();
         assert_eq!(data, [1, 2]);
-        decode_chunk(&mut Vec::new(), b"\\x|0").unwrap();
-        for line in [&b"\\x01"[..], b"\\x01|2", b"\\x0102|", b"ERROR:  oops"] {
+        decode_chunk(&mut Vec::new(), b"|0").unwrap();
+        for line in [&b"AQ=="[..], b"AQ==|2", b"AQI=|", b"ERROR:  oops"] {
             assert!(decode_chunk(&mut Vec::new(), line).is_err());
         }
     }

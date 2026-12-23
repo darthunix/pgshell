@@ -1,5 +1,6 @@
 //! Moves files to and from a PostgreSQL server and runs programs there, using only psql.
 
+mod base64;
 mod commands;
 mod hex;
 mod psql;
@@ -23,10 +24,10 @@ pgshell call     FUNC [ARG...]  call an SQL function and print its result; a sin
 
 PGSHELL_PSQL is the psql command with its arguments (default: psql -X), for example:
   PGSHELL_PSQL='docker exec -i pg psql -X -U postgres mydb'
-PGSHELL_CHUNK is the number of bytes sent or received per query (default: 32000)";
+PGSHELL_CHUNK is the number of bytes sent or received per query (default: 48000)";
 
-// Hex doubles the data, and some channels drop a query longer than 64 KiB.
-const DEFAULT_CHUNK: NonZeroU32 = NonZeroU32::new(32_000).unwrap();
+// Base64 makes 64000 characters of this, and some channels drop a query longer than 64 KiB.
+const DEFAULT_CHUNK: NonZeroU32 = NonZeroU32::new(48_000).unwrap();
 
 fn main() -> ExitCode {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();

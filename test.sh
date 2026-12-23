@@ -41,11 +41,11 @@ files() {
     cmp "../$f" out
     rm out
   done
-  # By default a query fits into 64 KiB: longer lines are dropped here.
-  echo "LC_ALL=C awk 'length < 65536' | $PGSHELL_PSQL" > narrow
+  # By default a query and its output fit into 64 KiB: longer lines are dropped here.
+  echo "LC_ALL=C awk 'length < 65536' | $PGSHELL_PSQL | LC_ALL=C awk 'length < 65536'" > narrow
   cp ../big "$weird"
   PGSHELL_PSQL="bash '$PWD/narrow'" "$pgshell" upload "$weird" "$PWD/default"
-  "$pgshell" download "$PWD/default" "$weird 2"
+  PGSHELL_PSQL="bash '$PWD/narrow'" "$pgshell" download "$PWD/default" "$weird 2"
   cmp ../big "$weird 2"
   # Two transfers at the same time.
   "$pgshell" upload ../big "$PWD/a" & one=$!

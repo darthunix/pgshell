@@ -2,15 +2,6 @@
 
 use std::io;
 
-/// Appends the hex notation of `data` to `out`.
-pub fn encode(out: &mut Vec<u8>, data: &[u8]) {
-    const DIGITS: &[u8; 16] = b"0123456789abcdef";
-    out.extend(b"\\x");
-    for &b in data {
-        out.extend([DIGITS[(b >> 4) as usize], DIGITS[(b & 15) as usize]]);
-    }
-}
-
 /// Decodes the hex notation in `text` and appends the bytes to `out`.
 pub fn decode(out: &mut Vec<u8>, text: &[u8]) -> io::Result<()> {
     let bad = || io::Error::other("psql did not return bytea in hex format");
@@ -30,11 +21,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn roundtrip() {
-        let (mut text, mut data) = (Vec::new(), Vec::new());
-        encode(&mut text, &[0x00, 0x5c, 0xff]);
-        assert_eq!(text, b"\\x005cff");
-        decode(&mut data, &text).unwrap();
+    fn hex_is_decoded() {
+        let mut data = Vec::new();
+        decode(&mut data, b"\\x005cff").unwrap();
         assert_eq!(data, [0x00, 0x5c, 0xff]);
     }
 
