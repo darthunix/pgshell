@@ -315,7 +315,7 @@ fn identifier(s: &str) -> io::Result<&str> {
 }
 
 /// An SQL string literal; relies on standard_conforming_strings, which psql::run turns on.
-fn literal(s: &OsStr) -> Vec<u8> {
+pub fn literal(s: &OsStr) -> Vec<u8> {
     let mut out = vec![b'\''];
     for &b in s.as_bytes() {
         if b == b'\'' {

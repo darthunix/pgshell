@@ -45,7 +45,7 @@ creates the table `pgshell_buffer` and the server-side functions
 ([`script/tools.sql`](script/tools.sql)) in the current schema. Run it once per database and
 again after every update of `pgshell`.
 
-The server needs `perl`. The calling role needs:
+The server needs `perl` with the modules that come with it. The calling role needs:
 
 - to be a superuser or a member of `pg_execute_server_program`. This lets it run any program
   as the server's OS user, so grant it only to roles you trust;
@@ -60,6 +60,7 @@ pgshell download /srv/photo.jpg copy.jpg     # from the server
 pgshell run      'ls -l /srv'                # run a shell command there
 pgshell run      'tar tz' - < archive.tgz    # - passes stdin to it
 pgshell run                                  # prompt for commands
+pgshell stream   'tail -f /var/log/syslog'   # pass data on while the command runs
 ```
 
 - Paths on the server are best absolute: others are relative to its data directory.
@@ -105,6 +106,47 @@ It is not a terminal on the server:
   a command runs it ends the session and leaves a small temporary file with the variables on
   the server.
 
+### Streams
+
+`run` sends all the input before the command starts and shows the output after it has ended.
+`stream` passes both on while the command runs, so the two sides can talk:
+
+```sh
+pgshell stream 'while read -r name; do echo "hello, $name"; done'
+```
+
+Type a name, and the answer comes at once, from the same command each time. Ctrl+D ends the
+input; the command can still print the rest, and its exit code becomes that of `pgshell`.
+
+- The input is always passed on, without `-`. Add `< /dev/null` if there is none.
+- Any bytes may be sent. The order of `stdout` relative to `stderr` is not kept.
+- After a pause, input may take up to half a second to reach the command.
+- Each side holds at most `2 * PGSHELL_CHUNK` bytes of each stream in memory, however long
+  the stream is; here `PGSHELL_CHUNK` is limited to 48000. A slow reader slows its writer down.
+- It is not a terminal either: `vi`, `top` or a password prompt do not work.
+
+`PGSHELL_PSQL` must answer each query while its input is still open. A wrapper that first
+collects all its input will not do: `stream` gives up after 30 s and starts nothing. If the
+session is lost or replaced, `stream` ends with an error. It never reconnects or sends
+anything twice, as the command may already have acted on it.
+
+The command may run and be silent for as long as `pgshell` is there. It is stopped when:
+
+| Event | Time |
+|---|---|
+| `pgshell` is interrupted, e.g. with Ctrl+C, or a local stream fails | at once |
+| the session ends | within a second |
+| the server hears nothing from `pgshell`, although the session is still open | 30 s |
+| a stream is blocked: the command does not read its input, or nobody reads its output | 60 s |
+| the command has exited, but a process it started keeps its output open and is silent | 60 s |
+
+The command and its children get `TERM`, and `KILL` 5 seconds later. Then `pgshell` prints what
+has happened and exits with a code other than 0; if the server has not confirmed the stop, it
+says that the state of the command is unknown. A process that has left the process group of the
+command, for example with `setsid`, goes on.
+
+### Chunks
+
 `PGSHELL_CHUNK` sets the number of bytes sent or received per query, 48000 by default.
 In a query and its output the data is in base64 and takes a third more space, so by default a
 query fits into 64 KiB, a limit some channels have. Without such a limit, larger chunks are faster.
@@ -145,7 +187,8 @@ select upload('/srv/photo.jpg.gz', run('gzip -9', download('/srv/photo.jpg')));
 ## The buffer table
 
 `init` creates one table, `pgshell_buffer`, and functions; nothing else is stored in the
-database. All data goes through this table:
+database. All data goes through this table, except for that of `stream`, which uses a temporary
+table that holds one answer at a time:
 
 | Column | Content |
 |---|---|
@@ -187,7 +230,7 @@ truncate pgshell_buffer;
   and a value is limited to 1 GB. Data sent through `call` with `-` is in base64, so its own
   limit is about 750 MB. The commands `upload`, `download` and `run` have no such limits.
 - The server writes a file, or runs a command, in a single query, which must fit into
-  `statement_timeout`.
+  `statement_timeout`. This does not limit `stream`, whose queries take about half a second at most.
 - Data is part of the query text, so it can end up in the server log if the server logs
   statements.
 - If a command given to the SQL function `run` with input has a syntax error, a copy of the input

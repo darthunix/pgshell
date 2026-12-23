@@ -5,6 +5,7 @@ mod commands;
 mod hex;
 mod psql;
 mod shell;
+mod stream;
 
 use std::ffi::{OsStr, OsString};
 use std::io;
@@ -21,6 +22,8 @@ pgshell run      COMMAND [-]    run a shell command on the server, print its out
 pgshell run                     run commands from a prompt over one connection; there,
                                 edit FILE opens a server file in the local editor,
                                 upload and download work as above
+pgshell stream   COMMAND        run a shell command on the server and pass its input, output
+                                and standard error on while it runs; return its exit code
 pgshell def      SQLFILE        run an SQL file, e.g. with create function
 pgshell call     FUNC [ARG...]  call an SQL function and print its result; a single bytea
                                 result is written as its raw bytes, the ARG - is stdin
@@ -31,7 +34,7 @@ PGSHELL_PSQL is the psql command with its arguments (default: psql -X), for exam
 PGSHELL_CHUNK is the number of bytes sent or received per query (default: 48000)";
 
 // Base64 makes 64000 characters of this, and some channels drop a query longer than 64 KiB.
-const DEFAULT_CHUNK: NonZeroU32 = NonZeroU32::new(48_000).unwrap();
+pub const DEFAULT_CHUNK: NonZeroU32 = NonZeroU32::new(48_000).unwrap();
 
 fn main() -> ExitCode {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
@@ -54,6 +57,9 @@ fn main() -> ExitCode {
         [cmd] if cmd == "run" => chunk().and_then(shell::shell),
         [cmd, command] if cmd == "run" => run(command, false),
         [cmd, command, input] if cmd == "run" && input == "-" => run(command, true),
+        [cmd, command] if cmd == "stream" => chunk()
+            .and_then(|c| stream::stream(command, c))
+            .map(|status| code = status.into()),
         [cmd, file] if cmd == "def" => commands::define(Path::new(file)),
         [cmd, func, ref args @ ..] if cmd == "call" => {
             commands::call(&func.to_string_lossy(), args)
