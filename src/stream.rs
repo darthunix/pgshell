@@ -1,8 +1,58 @@
 //! `pgshell stream`: a command that runs on the server while its input and output flow.
 //!
-//! The command outlives the queries, see pgshell_stream in script/tools.sql. The main thread
-//! asks the server for news over and over; three more threads move data between the local
-//! streams and the queues, so a slow one of them holds up only itself.
+//! # Parts
+//!
+//! The command outlives the queries, so a daemon on the server owns it. `pgshell_stream_start`
+//! in script/tools.sql starts the daemon, and `pgshell_stream` talks to it. Only the session that
+//! has started the command can control it. The queries of a session run one by one, so both
+//! directions share its time.
+//!
+//! Here the main thread asks the server for news over and over, see [`exchange`]. Three more
+//! threads move data between the local streams and the queues, so a slow one of them holds up only
+//! itself. [`Flow`] decides what comes next. It does no input or output and gets the time from
+//! outside, so its tests need neither a server nor real minutes.
+//!
+//! # Exchange
+//!
+//! One query passes on a part of the input and brings the output that is ready, as far as there is
+//! room for them. Input leaves its queue only when the server has accepted it. If an answer is
+//! lost, it is unknown what the command has got, so the stream ends with an error: sending the
+//! data or starting the command again could repeat what has already been done.
+//!
+//! The exit code is returned once the command has exited, both outputs have ended and all that
+//! came from them has been written. Outputs that are closed do not yet mean success.
+//!
+//! # Memory
+//!
+//! A block has at most `C = min(PGSHELL_CHUNK, 48000)` bytes, so that a query or an answer fits
+//! into 64 KiB with its Base64. Each side has three queues of `2C`, so at most `6C` or 288000
+//! bytes of data. While a queue is full, its source is not read, and the other streams go on.
+//! Nothing is kept on disk, and nothing is dropped unless the stream fails.
+//!
+//! The length of a stream does not matter: with 1 GiB, as with 32 MiB, the daemon took about 4 MiB
+//! of memory and the client about 9 MiB.
+//!
+//! # Time limits
+//!
+//! | Event | Time | Who acts | Action |
+//! |---|---|---|---|
+//! | there was no query | 5 s, [`SILENCE`] | client | makes one to show that it is alive |
+//! | the server does not answer | 30 s, [`ANSWER`] | client | gives up |
+//! | there was no request | 30 s | daemon | stops the command |
+//! | the backend of the session is gone | 1 s | daemon | stops the command |
+//! | a full queue gives up no byte | 60 s, [`STUCK`] | client | stops the command |
+//! | after the exit an output is open but silent | 60 s, [`STUCK`] | client | stops what is left |
+//! | the command goes on after `TERM` | 5 s | daemon | sends `KILL` |
+//!
+//! Each full queue has a timer of its own, which progress of another stream does not reset. The
+//! command itself may be silent for any time. `statement_timeout` limits a query, not the command.
+//!
+//! # Stopping
+//!
+//! The daemon signals the process group of the command, so a process that has left the group goes
+//! on. If it does not confirm within [`STOP`] that the group is gone, the state of the command is
+//! unknown, and the client says so. Ctrl+C in a terminal also reaches psql. The session is then
+//! usually lost, and the daemon stops the command by itself.
 
 use std::collections::VecDeque;
 use std::ffi::OsStr;
