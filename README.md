@@ -3,6 +3,11 @@
 Copies files to and from a PostgreSQL server, runs programs there and calls SQL functions,
 all through `psql`. It is a thin wrapper around it with no other runtime dependencies.
 
+It is for administrators who have `psql` and a superuser role in the cluster, but no SSH access
+to the server. PostgreSQL already lets such a role run programs as the OS user of the server
+(usually `postgres`); `pgshell` turns that into a handy shell: run a command, put a file on the
+server, take one back. It gives no rights that the role does not already have.
+
 Data travels in chunks through a table with plain `INSERT` and `SELECT`: the client uses no
 `COPY` and no cursors, so any channel that carries psql input and output will do. On the
 server, `COPY ... FROM/TO PROGRAM` moves it between the table and files or programs.
@@ -121,26 +126,6 @@ select upload('/srv/photo.jpg.gz', run('gzip -9', download('/srv/photo.jpg')));
   statements.
 - If a command given to `run` with `-` has a syntax error, a copy of its input stays among the
   server's temporary files.
-
-## Upgrading from put and get
-
-Earlier versions stored files in tables with `put` and `get`. This version does not read
-them: fetch the files with the old version first, or write them to the server's disk after
-`pgshell init`:
-
-```sql
-select upload('/srv/photo.jpg', string_agg(data, '' order by n))
-from files where name = 'photo.jpg';
-```
-
-## Tests
-
-```sh
-cargo test
-```
-
-The tests start a temporary PostgreSQL cluster and need `initdb`, `pg_ctl` and
-`psql` in `PATH`, and `perl`.
 
 ## License
 
