@@ -78,7 +78,16 @@ $ pgshell run
 /home/postgres$ cd /srv
 /srv$ f='my photo.jpg'
 /srv$ ls -l "$f"
+/srv$ edit notes.txt
 ```
+
+- The arrows bring back the commands of this session; the history is not written to disk.
+- Tab completes commands, files and `$variables`. It needs `bash` on the server.
+- `edit FILE` opens a server file in the local `$VISUAL`, `$EDITOR` or `vi` and writes it back
+  after the editor exits. It does not overwrite a file that has changed on the server
+  meanwhile: your version then stays in a local temporary file, whose path is printed.
+  Without the right to write the file it warns you and opens the copy read-only.
+  An editor with a window must wait, for example `EDITOR='code --wait'`.
 
 It is not a terminal on the server:
 
@@ -88,8 +97,9 @@ It is not a terminal on the server:
 - functions, aliases and shell options are not kept, and every variable is exported;
 - the output of a command that outlives `statement_timeout` is lost: start it with
   `nohup ... > log 2>&1 &`;
-- `exit` or Ctrl+D ends the session. Ctrl+C ends it too, but leaves a small temporary file
-  with the variables on the server.
+- `exit` or Ctrl+D ends the session. Ctrl+C drops the line being typed, but while
+  a command runs it ends the session and leaves a small temporary file with the variables on
+  the server.
 
 `PGSHELL_CHUNK` sets the number of bytes sent or received per query, 48000 by default.
 In a query and its output the data is in base64 and takes a third more space, so by default a

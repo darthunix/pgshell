@@ -136,7 +136,7 @@ pub fn function(func: &str, id: &str, arg: &OsStr, tail: &str) -> Vec<u8> {
 
 /// Writes inserts that put `input` into the buffer and returns its size; `name` is for
 /// error messages.
-fn send(
+pub fn send(
     sql: &mut dyn Write,
     id: &str,
     mut input: impl Read,

@@ -5,3 +5,6 @@ edition = "2021"
 license = "BSD-2-Clause"
 rust-version = "1.88"
 publish = false
+
+[dependencies]
+rustyline = { version = "19", default-features = false }

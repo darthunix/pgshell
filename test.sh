@@ -127,6 +127,56 @@ EOF
   PGSHELL_PSQL=false fails "$pgshell" run < commands
 }
 
+# edit in the prompt, with scripts for the editor. Their files go to a directory of ours.
+edit() {
+  mkdir local remote
+  export TMPDIR="$PWD/local" name="$PWD/remote/it's a.txt"
+  run_edit() { VISUAL=$1; export VISUAL; printf '%s\n' "name=\"$name\"" "$2" 'echo "status $?"' | "$pgshell" run 2>&1; }
+  cp ../small "$name"; chmod 750 "$name"
+  [ "$(run_edit "cp ../big" 'edit "$name"')" = 'status 0' ]
+  cmp ../big "$name"; [ -x "$name" ]
+  VISUAL="cp '$dir/exact'" PGSHELL_CHUNK=1000 "$pgshell" run <<< "cd '$PWD/remote'
+edit it\\'s\\ a.txt"
+  cmp ../exact "$name"
+  # A new file, an empty result, no changes.
+  [ "$(run_edit "cp ../small" "edit '$PWD/remote/new'")" = 'status 0' ]; cmp ../small remote/new
+  [ "$(run_edit "cp ../empty" "edit '$PWD/remote/new'")" = 'status 0' ]; cmp ../empty remote/new
+  run_edit true "edit '$PWD/remote/none'" > out; grep -q 'no changes' out
+  [ ! -e remote/none ] && [ -z "$(ls local)" ]
+  # The file is not touched, and the edited copy is kept: changed or removed meanwhile, a
+  # failure of the editor, no rights.
+  cp ../small remote/f
+  for editor in "echo theirs > '$PWD/remote/f'; cp ../exact" "rm '$PWD/remote/f'; cp ../exact" \
+      "f() { cp ../exact \"\$1\"; return 1; }; f"; do
+    cp ../small remote/f
+    run_edit "$editor" "edit '$PWD/remote/f'" > out
+    grep -q 'not saved' out; grep -q 'status 1' out
+    cmp ../exact local/*/f; rm -r local/*
+    [ ! -e remote/f ] || ! cmp -s ../exact remote/f
+  done
+  # Without the right to write there is a warning before the editor starts.
+  cp ../small remote/f; chmod 400 remote/f; mkdir remote/ro; chmod 500 remote/ro
+  for file in f ro/f; do
+    run_edit "echo started; cp -f ../exact" "edit '$PWD/remote/$file'" > out
+    [[ $(cat out) == *'no write permission'*started*'not saved'*'status 1' ]]
+    cmp ../exact local/*/f; rm -rf local/*
+  done
+  cmp ../small remote/f; [ ! -e remote/ro/f ]
+  run_edit '[ -w "$1" ] || echo read-only; true' "edit '$PWD/remote/f'" > out
+  grep -q read-only out; grep -q 'no changes' out
+  # Not readable: the editor does not start.
+  chmod 0 remote/f
+  run_edit 'echo started; true' "edit '$PWD/remote/f'" > out
+  grep -q 'Permission denied' out; grep -q 'status 1' out
+  if grep -q started out; then exit 1; fi
+  # Nothing to edit.
+  for args in '' 'a b' "'$PWD/remote'" '('; do
+    run_edit "cp ../small" "edit $args" > out
+    if grep -q 'status 0' out; then echo "edit $args has not failed" >&2; exit 1; fi
+  done
+  [ -z "$(ls local)" ]
+}
+
 errors() {
   query 'create role guest login; grant select, insert, delete on pgshell_buffer to guest' >/dev/null
   guest=${PGSHELL_PSQL/-U postgres/-U guest}
@@ -276,13 +326,13 @@ EOF
 }
 
 pids=()
-for group in files run shell errors functions wrappers swaps; do
+for group in files run shell edit errors functions wrappers swaps; do
   mkdir "$group.d"
   (cd "$group.d"; $group) & pids+=($!)
 done
 failed=0
 i=0
-for group in files run shell errors functions wrappers swaps; do
+for group in files run shell edit errors functions wrappers swaps; do
   wait "${pids[$i]}" || { echo "failed: $group" >&2; failed=1; }
   i=$((i + 1))
 done

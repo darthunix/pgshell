@@ -18,7 +18,8 @@ pgshell upload   LOCAL REMOTE   copy a local file to the server, overwriting REM
 pgshell download REMOTE LOCAL   copy a file from the server
 pgshell run      COMMAND [-]    run a shell command on the server, print its output and
                                 return its exit code; with - it gets stdin
-pgshell run                     run commands from a prompt over one connection
+pgshell run                     run commands from a prompt over one connection; there,
+                                edit FILE opens a server file in the local editor
 pgshell def      SQLFILE        run an SQL file, e.g. with create function
 pgshell call     FUNC [ARG...]  call an SQL function and print its result; a single bytea
                                 result is written as its raw bytes, the ARG - is stdin
