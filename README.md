@@ -147,6 +147,27 @@ has happened and exits with a code other than 0; if the server has not confirmed
 says that the state of the command is unknown. A process that has left the process group of the
 command, for example with `setsid`, goes on.
 
+### ssh through stream
+
+To reach `host2` with plain `ssh host2`, add it to `~/.ssh/config` on your machine:
+
+```
+Host host2
+    User bob
+    ProxyCommand pgshell stream 'bash -c "exec 3<>/dev/tcp/%h/%p; cat <&3 & cat >&3"'
+```
+
+`ssh` itself then runs on your machine, and only its connection goes through PostgreSQL. So the
+terminal works in full, your keys and passwords do not get to the server, and `scp` works too.
+
+- The server looks up the name and connects, so `host2` must be reachable from there. If the name
+  differs, add `HostName`; `HostName localhost` is the server itself, if `sshd` runs on it.
+- `ssh` needs `pgshell` in `PATH` and `PGSHELL_PSQL` in the environment. To do without, write
+  `ProxyCommand env PGSHELL_PSQL='...' /path/to/pgshell stream ...`.
+- If the server has `nc`, the command can be shorter: `pgshell stream 'nc %h %p'`.
+- When `ssh` ends, `pgshell` prints `interrupted`, which does no harm. The exit code is right.
+- Each key takes a few tenths of a second, and large files are slow.
+
 ### run
 
 `run` is simpler: it sends all the input first and shows the output after the command has
