@@ -59,6 +59,7 @@ pgshell upload   photo.jpg /srv/photo.jpg    # to the server
 pgshell download /srv/photo.jpg copy.jpg     # from the server
 pgshell run      'ls -l /srv'                # run a shell command there
 pgshell run      'tar tz' - < archive.tgz    # - passes stdin to it
+pgshell run                                  # prompt for commands
 ```
 
 - Paths on the server are best absolute: others are relative to its data directory.
@@ -66,8 +67,29 @@ pgshell run      'tar tz' - < archive.tgz    # - passes stdin to it
   arrived. `download` fails if the local file exists.
 - `download` writes to `LOCAL.part` and renames it on success. After an interrupted
   `download`, remove the leftover `LOCAL.part` by hand.
-- `run` prints the output after the command has finished, and fails if it exits non-zero. Its
-  standard error goes to the server log; add `2>&1` to see it.
+- `run` prints the output and the standard error after the command has finished, and exits with
+  its exit code.
+
+`run` without a command opens a prompt. All its commands go through one connection, and the
+directory, the variables and `$?` pass from one to the next:
+
+```
+$ pgshell run
+/home/postgres$ cd /srv
+/srv$ f='my photo.jpg'
+/srv$ ls -l "$f"
+```
+
+It is not a terminal on the server:
+
+- each line is a complete command for `bash`, or `sh` if there is none, and its output, with the
+  standard error, appears after it has finished;
+- commands get no input, so `vi`, `top` or a password prompt do not work;
+- functions, aliases and shell options are not kept, and every variable is exported;
+- the output of a command that outlives `statement_timeout` is lost: start it with
+  `nohup ... > log 2>&1 &`;
+- `exit` or Ctrl+D ends the session. Ctrl+C ends it too, but leaves a small temporary file
+  with the variables on the server.
 
 `PGSHELL_CHUNK` sets the number of bytes sent or received per query, 48000 by default.
 In a query and its output the data is in base64 and takes a third more space, so by default a
@@ -124,8 +146,8 @@ select upload('/srv/photo.jpg.gz', run('gzip -9', download('/srv/photo.jpg')));
   `statement_timeout`.
 - Data is part of the query text, so it can end up in the server log if the server logs
   statements.
-- If a command given to `run` with `-` has a syntax error, a copy of its input stays among the
-  server's temporary files.
+- If a command given to the SQL function `run` with input has a syntax error, a copy of the input
+  stays among the server's temporary files.
 
 ## License
 

@@ -4,6 +4,7 @@ mod base64;
 mod commands;
 mod hex;
 mod psql;
+mod shell;
 
 use std::ffi::{OsStr, OsString};
 use std::io;
@@ -15,8 +16,9 @@ const USAGE: &str = "\
 pgshell init                    install the server side; repeat after an update of pgshell
 pgshell upload   LOCAL REMOTE   copy a local file to the server, overwriting REMOTE
 pgshell download REMOTE LOCAL   copy a file from the server
-pgshell run      COMMAND [-]    run a shell command on the server and print its output;
-                                with - it gets stdin
+pgshell run      COMMAND [-]    run a shell command on the server, print its output and
+                                return its exit code; with - it gets stdin
+pgshell run                     run commands from a prompt over one connection
 pgshell def      SQLFILE        run an SQL file, e.g. with create function
 pgshell call     FUNC [ARG...]  call an SQL function and print its result; a single bytea
                                 result is written as its raw bytes, the ARG - is stdin
@@ -32,6 +34,13 @@ const DEFAULT_CHUNK: NonZeroU32 = NonZeroU32::new(48_000).unwrap();
 fn main() -> ExitCode {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     let args: Vec<&OsStr> = args.iter().map(OsString::as_os_str).collect();
+    let mut code = ExitCode::SUCCESS;
+    let mut run = |command, input| {
+        code = chunk()
+            .and_then(|c| commands::run(command, input, c))?
+            .into();
+        Ok(())
+    };
     let result = match args[..] {
         [cmd] if cmd == "init" => commands::init(),
         [cmd, local, remote] if cmd == "upload" => {
@@ -40,10 +49,9 @@ fn main() -> ExitCode {
         [cmd, remote, local] if cmd == "download" => {
             chunk().and_then(|c| commands::download(remote, Path::new(local), c))
         }
-        [cmd, command] if cmd == "run" => chunk().and_then(|c| commands::run(command, false, c)),
-        [cmd, command, input] if cmd == "run" && input == "-" => {
-            chunk().and_then(|c| commands::run(command, true, c))
-        }
+        [cmd] if cmd == "run" => chunk().and_then(shell::shell),
+        [cmd, command] if cmd == "run" => run(command, false),
+        [cmd, command, input] if cmd == "run" && input == "-" => run(command, true),
         [cmd, file] if cmd == "def" => commands::define(Path::new(file)),
         [cmd, func, ref args @ ..] if cmd == "call" => {
             commands::call(&func.to_string_lossy(), args)
@@ -54,7 +62,7 @@ fn main() -> ExitCode {
         }
     };
     match result {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(()) => code,
         Err(e) => {
             eprintln!("pgshell: {e}");
             ExitCode::FAILURE

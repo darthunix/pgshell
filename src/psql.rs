@@ -1,7 +1,7 @@
 //! Runs psql: the command with its arguments comes from the PGSHELL_PSQL environment variable.
 
 use std::io::{self, BufRead, BufReader, Write};
-use std::process::{Command, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -45,6 +45,86 @@ pub fn unique_id() -> String {
     )
 }
 
+fn spawn() -> io::Result<(Child, ChildStdin, ChildStdout)> {
+    // The command is parsed by sh, so quoting works: `ssh host psql "my db"`.
+    let mut child = Command::new("sh")
+        .arg("-c")
+        .arg(std::env::var_os("PGSHELL_PSQL").unwrap_or_else(|| "psql -X".into()))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let stdin = child.stdin.take().expect("stdin is piped");
+    let stdout = child.stdout.take().expect("stdout is piped");
+    Ok((child, stdin, stdout))
+}
+
+/// A psql that stays open between queries. It goes on after an error of the server.
+pub struct Session {
+    child: Child,
+    /// None once the session is being closed.
+    stdin: Option<ChildStdin>,
+    stdout: BufReader<ChildStdout>,
+}
+
+impl Session {
+    pub fn open() -> io::Result<Self> {
+        let (child, stdin, stdout) = spawn()?;
+        let mut session = Session {
+            child,
+            stdin: Some(stdin),
+            stdout: BufReader::new(stdout),
+        };
+        let mut sql = [
+            SETTINGS,
+            b"\\set ON_ERROR_STOP off\n\\set SHOW_CONTEXT never\n",
+            ROLLBACK,
+        ]
+        .concat();
+        writeln!(
+            sql,
+            "set standard_conforming_strings = on; set pgshell.run = '{}';",
+            unique_id()
+        )?;
+        session.ask(&sql, |_| ())?;
+        Ok(session)
+    }
+
+    /// Runs `sql`, which must fit into a pipe and end with a complete statement, passes the output to `on_line` line by line
+    /// and returns what it returned last.
+    pub fn ask<T: Default>(
+        &mut self,
+        sql: &[u8],
+        mut on_line: impl FnMut(&[u8]) -> T,
+    ) -> io::Result<T> {
+        let ended = || io::Error::other("psql exited, the session is over");
+        let mark = format!("pgshell-done-{}", unique_id());
+        let stdin = self.stdin.as_mut().expect("open until dropped");
+        stdin
+            .write_all(sql)
+            .and_then(|()| writeln!(stdin, "\\echo {mark}"))
+            .map_err(|_| ended())?;
+        let (mut line, mut last) = (Vec::new(), T::default());
+        loop {
+            line.clear();
+            if self.stdout.read_until(b'\n', &mut line)? == 0 {
+                return Err(ended());
+            }
+            if line.trim_ascii() == mark.as_bytes() {
+                return Ok(last);
+            }
+            last = on_line(&line);
+        }
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        // The end of its input is what makes psql exit.
+        self.stdin = None;
+        let _ = self.child.wait();
+    }
+}
+
 /// Runs the SQL from `script` in one transaction and passes the output to `on_line`,
 /// line by line with line endings.
 ///
@@ -64,15 +144,7 @@ pub fn run(
     ];
     let ([start, done, committed], id) = (&marks, &id);
 
-    // The command is parsed by sh, so quoting works: `ssh host psql "my db"`.
-    let mut child = Command::new("sh")
-        .arg("-c")
-        .arg(std::env::var_os("PGSHELL_PSQL").unwrap_or_else(|| "psql -X".into()))
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()?;
-    let mut stdin = child.stdin.take().expect("stdin is piped");
-    let stdout = child.stdout.take().expect("stdout is piped");
+    let (mut child, mut stdin, stdout) = spawn()?;
 
     // Writing happens in a separate thread to avoid a deadlock when both pipes are full.
     let (sent, received) = thread::scope(|s| {

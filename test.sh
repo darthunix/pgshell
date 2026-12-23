@@ -63,17 +63,68 @@ run() {
   [ "$(echo unused | "$pgshell" run cat)" = '' ]      # stdin is passed only with -
   [ "$("$pgshell" run 'head -c 1' - < ../exact | wc -c | tr -dc 0-9)" = 1 ]   # input is not read to the end
   [ "$("$pgshell" run 'echo hi # x')" = hi ]
-  # Output of one chunk takes one session, more takes two.
+  # Output of one chunk, with the line "0 0" before it, takes one session, more takes two.
   echo "echo x >> '$PWD/sessions'; exec $PGSHELL_PSQL" > count
-  for size in 1:1 1000:1 1001:2 3000:2; do
+  for size in 1:1 996:1 997:2 3000:2; do
     : > sessions
     PGSHELL_PSQL="bash '$PWD/count'" PGSHELL_CHUNK=1000 \
       "$pgshell" run "head -c ${size%:*} '$dir/exact'" > out
     head -c "${size%:*}" ../exact | cmp - out
     [ "$(grep -c x sessions)" = "${size#*:}" ]
   done
-  fails "$pgshell" run 'exit 3'
-  fails "$pgshell" run 'cat; exit 3' - < ../small
+  # The exit code and the standard error are those of the command.
+  for chunk in 1 3 48000; do
+    code=0
+    PGSHELL_CHUNK=$chunk "$pgshell" run 'cat; echo oops >&2; exit 3' - < ../small > out 2> err || code=$?
+    [ $code = 3 ]; cmp ../small out; [ "$(cat err)" = oops ]
+  done
+  code=0; "$pgshell" run '(' - < ../small 2> err || code=$?
+  [ $code != 0 ]; grep -qi 'syntax error' err
+  if grep -q pgshell_run err; then echo 'an SQL error for an error of the command' >&2; exit 1; fi
+}
+
+# The prompt: one connection, and commands that see what the previous ones did.
+shell() {
+  mkdir "it's" gone
+  cat > commands <<EOF
+cd "$PWD/it's"
+pwd
+cd /
+cd -
+x="a 'b'"
+echo "\$x"
+unset x; echo "[\$x]"
+sh -c 'exit 7'
+echo \$?
+(
+echo \$?
+echo a | tr a b | while read l; do echo "<\$l>"; done
+nofunc 2>/dev/null
+x=kept
+sh -c 'kill -9 \$PPID'
+cd "$PWD/gone"; rmdir "$PWD/gone"
+echo must not run
+pwd; echo \$x
+printf 'a\\0b'
+cat '$dir/exact'
+exit
+echo must not run
+EOF
+  {
+    printf '%s\n' "$PWD/it's" "$PWD/it's" "a 'b'" '[]' 7 syntax
+    printf '%s\n' "$(sh -c "trap 'echo \$?' EXIT; eval '('" 2>/dev/null)" '<b>' gone / kept
+    printf 'a\0b'
+    cat ../exact
+  } > want
+  echo "echo x >> '$PWD/sessions'; exec $PGSHELL_PSQL" > count
+  PGSHELL_PSQL="bash '$PWD/count'" PGSHELL_CHUNK=1000 "$pgshell" run < commands 2>/dev/null |
+    LC_ALL=C sed -e 's/^.*[Ss]yntax error.*/syntax/' -e 's/^.*cd: .*gone.*/gone/' > got
+  cmp want got
+  [ "$(cat sessions)" = x ]
+  # The variables do not get into the log.
+  [ "$(printf 'x=$((123456000 + 789))\necho $x\n' | "$pgshell" run)" = 123456789 ]
+  if grep -q 123456789 ../log; then echo 'a variable is in the log' >&2; exit 1; fi
+  PGSHELL_PSQL=false fails "$pgshell" run < commands
 }
 
 errors() {
@@ -225,13 +276,13 @@ EOF
 }
 
 pids=()
-for group in files run errors functions wrappers swaps; do
+for group in files run shell errors functions wrappers swaps; do
   mkdir "$group.d"
   (cd "$group.d"; $group) & pids+=($!)
 done
 failed=0
 i=0
-for group in files run errors functions wrappers swaps; do
+for group in files run shell errors functions wrappers swaps; do
   wait "${pids[$i]}" || { echo "failed: $group" >&2; failed=1; }
   i=$((i + 1))
 done
@@ -240,7 +291,7 @@ done
 # A broken command leaves its input behind (see script/tools.sql); this also proves that
 # the check of tmp works.
 [ -z "$(ls tmp)" ] || { echo "left on the server: $(ls tmp)" >&2; exit 1; }
-fails "$pgshell" run '(' - < small
+fails "$pgshell" call run '(' - < small
 [ "$(ls tmp | wc -l | tr -dc 0-9)" = 1 ]
 
 # Nothing is left in the buffer.

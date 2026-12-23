@@ -56,25 +56,78 @@ pub fn download(remote: &OsStr, out: &Path, chunk: NonZeroU32) -> io::Result<()>
         })
 }
 
-/// Runs a shell command on the server and writes its output to stdout. With `input`,
-/// the command gets our stdin.
-pub fn run(command: &OsStr, input: bool, chunk: NonZeroU32) -> io::Result<()> {
+/// Runs a shell command on the server, passes on its output and standard error and returns
+/// its exit code. With `input`, the command gets our stdin.
+pub fn run(command: &OsStr, input: bool, chunk: NonZeroU32) -> io::Result<u8> {
+    // The status and the errors travel before the output: a failed SQL call would bring the
+    // text of our function instead of them. With eval, a syntax error is an error of the
+    // command alone.
+    let script = [
+        b"e=$(mktemp) && o=$(mktemp) || exit\n( eval ",
+        &quote(command.as_bytes())[..],
+        b" ) > \"$o\" 2> \"$e\"; st=$?\n\
+        echo $st $(wc -c < \"$e\") && cat \"$e\" \"$o\"; st=$?; rm -f \"$e\" \"$o\"; exit $st",
+    ]
+    .concat();
     let id = psql::unique_id();
-    fetch(&id, io::stdout(), |sql| {
+    let mut result = RunResult::default();
+    fetch(&id, &mut result, |sql| {
         if input {
             send(sql, &id, io::stdin(), Path::new("stdin"), chunk)?;
         }
         sql.write_all(&function(
             "pgshell_run",
             &id,
-            command,
+            OsStr::from_bytes(&script),
             &format!(", {chunk}"),
         ))
-    })
+    })?;
+    match result.status {
+        Some(status) => Ok(status),
+        None => Err(io::Error::other("the server did not return an exit code")),
+    }
+}
+
+/// Takes the output of the script above, `<status> <length of errors>\n<errors><output>`,
+/// apart.
+#[derive(Default)]
+struct RunResult {
+    head: Vec<u8>,
+    status: Option<u8>,
+    errors: usize,
+}
+
+impl Write for RunResult {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        if self.status.is_none() {
+            // Byte by byte: a chunk may end inside the first line.
+            if data.first() != Some(&b'\n') {
+                self.head.extend(data.first());
+                return Ok(data.len().min(1));
+            }
+            let head = String::from_utf8_lossy(&self.head);
+            let bad = || io::Error::other(format!("invalid result of a command: {head}"));
+            let (status, errors) = head.split_once(' ').ok_or_else(bad)?;
+            self.errors = errors.trim().parse().map_err(|_| bad())?;
+            self.status = Some(status.parse().map_err(|_| bad())?);
+            return Ok(1);
+        }
+        if self.errors > 0 {
+            let part = &data[..data.len().min(self.errors)];
+            io::stderr().write_all(part)?;
+            self.errors -= part.len();
+            return Ok(part.len());
+        }
+        io::stdout().write(data)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        io::stdout().flush()
+    }
 }
 
 /// A call of one of our functions that work on the buffer.
-fn function(func: &str, id: &str, arg: &OsStr, tail: &str) -> Vec<u8> {
+pub fn function(func: &str, id: &str, arg: &OsStr, tail: &str) -> Vec<u8> {
     let mut sql = format!("select {func}('{id}', ").into_bytes();
     sql.extend(literal(arg));
     sql.extend(format!("{tail}) where {};\n", psql::SAME_SESSION).as_bytes());
@@ -232,7 +285,7 @@ pub fn call(func: &str, args: &[&OsStr]) -> io::Result<()> {
 }
 
 /// Decodes an output line `<base64>|<length>` and appends the bytes to `out`.
-fn decode_chunk(out: &mut Vec<u8>, line: &[u8]) -> io::Result<()> {
+pub fn decode_chunk(out: &mut Vec<u8>, line: &[u8]) -> io::Result<()> {
     let bad = || {
         let line = String::from_utf8_lossy(&line[..line.len().min(200)]);
         io::Error::other(format!(
@@ -269,6 +322,19 @@ fn literal(s: &OsStr) -> Vec<u8> {
             out.push(b'\'');
         }
         out.push(b);
+    }
+    out.push(b'\'');
+    out
+}
+
+/// One word for the shell on the server.
+pub fn quote(s: &[u8]) -> Vec<u8> {
+    let mut out = vec![b'\''];
+    for &b in s {
+        match b {
+            b'\'' => out.extend(b"'\\''"),
+            _ => out.push(b),
+        }
     }
     out.push(b'\'');
     out
