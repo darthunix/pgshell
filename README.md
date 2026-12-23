@@ -141,3 +141,7 @@ cargo test
 
 The tests start a temporary PostgreSQL cluster and need `initdb`, `pg_ctl` and
 `psql` in `PATH`, and `perl`.
+
+## License
+
+[BSD 2-Clause](LICENSE)
