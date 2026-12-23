@@ -2,16 +2,17 @@
 
 use std::cell::RefCell;
 use std::collections::BTreeSet;
-use std::ffi::OsStr;
-use std::fs;
+use std::ffi::{OsStr, OsString};
+use std::fmt::Display;
+use std::fs::{self, File};
 use std::io::{self, BufRead, IsTerminal, Write};
 use std::num::NonZeroU32;
-use std::os::unix::ffi::OsStrExt;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-use std::path::Path;
-use std::process::Command;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
-use rustyline::completion::{Completer, Pair};
+use rustyline::completion::{Completer, FilenameCompleter, Pair};
 use rustyline::error::ReadlineError;
 use rustyline::highlight::Highlighter;
 use rustyline::hint::Hinter;
@@ -19,7 +20,7 @@ use rustyline::history::DefaultHistory;
 use rustyline::validate::Validator;
 use rustyline::{CompletionType, Config, Context, Editor, Helper};
 
-use crate::commands::{decode_chunk, function, quote, send};
+use crate::commands::{at, decode_chunk, function, quote, send};
 use crate::psql::{self, Session};
 
 /// Runs each line of stdin as a command on the server. The server starts a new shell for
@@ -108,6 +109,8 @@ impl Shell {
             b"" => {}
             b"exit" => return Ok(false),
             b"edit" => self.edit(&line[4..])?,
+            b"upload" => self.upload(line)?,
+            b"download" => self.download(line)?,
             _ => {
                 let output = self.execute(line, None)?;
                 self.print(&output)?;
@@ -126,16 +129,90 @@ impl Shell {
         out.flush()
     }
 
+    /// Reports a local error, which does not end the session.
+    fn fail(&mut self, message: impl Display) -> io::Result<()> {
+        self.state.status = b"1".to_vec();
+        eprintln!("pgshell: {message}");
+        Ok(())
+    }
+
+    /// `upload LOCAL REMOTE`: each path is parsed by the shell of its side, and may be a
+    /// directory. Here and in `download` the file is held in memory.
+    fn upload(&mut self, line: &[u8]) -> io::Result<()> {
+        let [_, local, remote] = words(line)[..] else {
+            return self.fail("usage: upload LOCAL REMOTE");
+        };
+        let local = match local_path(local) {
+            Ok(path) => path,
+            Err(e) => return self.fail(e),
+        };
+        let data = match fs::read(&local) {
+            Ok(data) => data,
+            Err(e) => return self.fail(at(&local, e)),
+        };
+        let name = local.file_name().unwrap_or_default();
+        let save = [
+            &one_argument(remote, "upload LOCAL REMOTE")[..],
+            b"[ ! -d \"$1\" ] || set -- \"${1%/}\"/",
+            &quote(name.as_bytes()),
+            b"; cat > \"$1\"",
+        ]
+        .concat();
+        // Stays so if the server does not tell the status.
+        self.state.status = b"1".to_vec();
+        let output = self.execute(&save, Some(&data))?;
+        self.print(&output)
+    }
+
+    /// `download REMOTE LOCAL`: does not overwrite a local file.
+    fn download(&mut self, line: &[u8]) -> io::Result<()> {
+        let [_, remote, local] = words(line)[..] else {
+            return self.fail("usage: download REMOTE LOCAL");
+        };
+        let mut local = match local_path(local) {
+            Ok(path) => path,
+            Err(e) => return self.fail(e),
+        };
+        if local.symlink_metadata().is_ok() && !local.is_dir() {
+            return self.fail(format!("{} already exists", local.display()));
+        }
+        // The name and the content.
+        let load = [
+            &one_argument(remote, "download REMOTE LOCAL")[..],
+            b"[ ! -d \"$1\" ] || { echo \"$1: is a directory\"; exit 1; }; \
+              : < \"$1\" || exit; printf '%s\\0' \"$1\"; cat < \"$1\"",
+        ]
+        .concat();
+        self.state.status = b"1".to_vec();
+        let output = self.execute(&load, None)?;
+        if self.state.status != b"0" {
+            return self.print(&output);
+        }
+        let mut parts = output.splitn(2, |&b| b == 0);
+        let name = Path::new(OsStr::from_bytes(parts.next().unwrap_or_default()));
+        let data = parts.next().unwrap_or_default();
+        if local.is_dir() {
+            local.push(name.file_name().unwrap_or_default());
+        }
+        let mut file = match File::create_new(&local) {
+            Ok(file) => file,
+            Err(e) => return self.fail(at(&local, e)),
+        };
+        if let Err(e) = file.write_all(data) {
+            let _ = fs::remove_file(&local);
+            return self.fail(at(&local, e));
+        }
+        Ok(())
+    }
+
     /// Opens a server file in the local editor and writes it back if it was changed.
     /// `args` are parsed by the server, so quotes, `~` and variables work.
     fn edit(&mut self, args: &[u8]) -> io::Result<()> {
         // The checksum, whether it can be written, the name and the content; no checksum if
         // there is no such file.
         let load = [
-            b"eval ",
-            &quote(&[b"set -- ", args].concat())[..],
-            b" || exit; [ $# = 1 ] || { echo 'usage: edit FILE'; exit 2; }; \
-              if [ -f \"$1\" ]; then cksum < \"$1\" || exit; \
+            &one_argument(args, "edit FILE")[..],
+            b"if [ -f \"$1\" ]; then cksum < \"$1\" || exit; \
               elif [ -e \"$1\" ]; then echo \"$1: not a regular file\"; exit 1; \
               else echo; fi; \
               if [ -e \"$1\" ]; then [ -w \"$1\" ]; else [ -w \"$(dirname -- \"$1\")\" ]; fi \
@@ -283,7 +360,52 @@ impl Shell {
     }
 }
 
-/// Completion with Tab; the server suggests the words.
+/// The start of a command that puts its only argument, parsed by the server, into `$1`.
+fn one_argument(args: &[u8], usage: &str) -> Vec<u8> {
+    let mut script = b"eval ".to_vec();
+    script.extend(quote(&[b"set -- ", args].concat()));
+    script
+        .extend(format!(" || exit; [ $# = 1 ] || {{ echo 'usage: {usage}'; exit 2; }}; ").bytes());
+    script
+}
+
+/// The path in `word`, which the local shell parses.
+fn local_path(word: &[u8]) -> io::Result<PathBuf> {
+    let script = [b"set -- ", word, b"\n[ $# = 1 ] && printf %s \"$1\""].concat();
+    let output = Command::new("sh")
+        .arg("-c")
+        .arg(OsStr::from_bytes(&script))
+        .stderr(Stdio::inherit())
+        .output()?;
+    if !output.status.success() {
+        let word = String::from_utf8_lossy(word);
+        return Err(io::Error::other(format!("not a single local path: {word}")));
+    }
+    Ok(OsString::from_vec(output.stdout).into())
+}
+
+/// The words of `line` as they are written, with quotes and backslashes.
+fn words(line: &[u8]) -> Vec<&[u8]> {
+    let (mut quote, mut escaped) = (None, false);
+    line.split(|&b| {
+        if escaped {
+            escaped = false;
+        } else if b == b'\\' && quote != Some(b'\'') {
+            escaped = true;
+        } else if quote == Some(b) {
+            quote = None;
+        } else if quote.is_none() && matches!(b, b'\'' | b'"') {
+            quote = Some(b);
+        } else {
+            return quote.is_none() && b.is_ascii_whitespace();
+        }
+        false
+    })
+    .filter(|word| !word.is_empty())
+    .collect()
+}
+
+/// Completion with Tab; the server suggests the words, except for local paths.
 struct Complete<'a>(&'a RefCell<Shell>);
 
 impl Helper for Complete<'_> {}
@@ -300,9 +422,13 @@ impl Completer for Complete<'_> {
         &self,
         line: &str,
         pos: usize,
-        _: &Context<'_>,
+        ctx: &Context<'_>,
     ) -> rustyline::Result<(usize, Vec<Pair>)> {
         let (start, word, is_command) = last_word(&line[..pos]);
+        let before = words(&line.as_bytes()[..start]);
+        if matches!(before[..], [b"upload"] | [b"download", _]) {
+            return FilenameCompleter::new().complete(line, pos, ctx);
+        }
         let variable = word.strip_prefix('$');
         let quoted =
             String::from_utf8_lossy(&quote(variable.unwrap_or(&word).as_bytes())).into_owned();
@@ -312,7 +438,7 @@ impl Completer for Complete<'_> {
             if word.is_empty() {
                 return Ok((start, Vec::new()));
             }
-            format!("compgen -c -- {quoted}")
+            format!("compgen -c -W 'download edit exit upload' -- {quoted}")
         } else {
             format!("compgen -d -S / -- {quoted}; compgen -f -- {quoted}")
         };
@@ -446,6 +572,13 @@ mod tests {
                 "{line}"
             );
         }
+    }
+
+    #[test]
+    fn line_is_split_into_words() {
+        let split = words(br#" upload  a\ b  "c d"'e "f' $x "#);
+        let want: [&[u8]; 4] = [b"upload", br"a\ b", br#""c d"'e "f'"#, b"$x"];
+        assert_eq!(split, want);
     }
 
     #[test]

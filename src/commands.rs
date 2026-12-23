@@ -340,7 +340,7 @@ pub fn quote(s: &[u8]) -> Vec<u8> {
     out
 }
 
-fn at(path: &Path, e: io::Error) -> io::Error {
+pub fn at(path: &Path, e: io::Error) -> io::Error {
     io::Error::new(e.kind(), format!("{}: {e}", path.display()))
 }
 

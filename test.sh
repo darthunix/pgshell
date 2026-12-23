@@ -127,6 +127,46 @@ EOF
   PGSHELL_PSQL=false fails "$pgshell" run < commands
 }
 
+# upload and download in the prompt.
+copy() {
+  mkdir here there
+  cp ../big "here/it's a"
+  # A local ~ and $x are local, and the others are of the server.
+  HOME="$PWD/here" x=big "$pgshell" run <<EOF > out 2>&1
+cd '$PWD/there'
+x=remote
+upload "$dir/\$x" \$x
+echo 1 \$?
+upload ~/it\\'s\\ a .
+upload '$dir/empty' "a  b"
+echo 2 \$?
+download \$x '$PWD/here/big'
+download "it's a" '$PWD/here/copy'
+download '$PWD/there/a  b' '$PWD/here'
+echo 3 \$?
+download \$x '$PWD/here/big'
+echo 4 \$?
+download nofile '$PWD/here/nofile'
+echo 5 \$?
+download . '$PWD/here/dir'
+echo 6 \$?
+upload '$PWD/nofile' x
+echo 7 \$?
+upload '$dir/small' /nodir/x
+echo 8 \$?
+upload '$dir/small'
+download a b c
+upload '$dir/small' (
+upload ( x
+echo 9 \$?
+EOF
+  cmp ../big there/remote; cmp ../big "there/it's a"; cmp ../empty 'there/a  b'
+  cmp ../big here/big; cmp ../big here/copy; cmp ../empty 'here/a  b'
+  [ "$(ls here | wc -l | tr -dc 0-9)" = 4 ] && [ "$(ls there | wc -l | tr -dc 0-9)" = 3 ]
+  [ "$(grep -c '^[123] 0$' out)" = 3 ] && [ "$(grep -c '^[456789] 1$' out)" = 6 ]
+  grep -q 'already exists' out; [ "$(grep -c '^pgshell: usage' out)" = 2 ]
+}
+
 # edit in the prompt, with scripts for the editor. Their files go to a directory of ours.
 edit() {
   mkdir local remote
@@ -326,13 +366,13 @@ EOF
 }
 
 pids=()
-for group in files run shell edit errors functions wrappers swaps; do
+for group in files run shell copy edit errors functions wrappers swaps; do
   mkdir "$group.d"
   (cd "$group.d"; $group) & pids+=($!)
 done
 failed=0
 i=0
-for group in files run shell edit errors functions wrappers swaps; do
+for group in files run shell copy edit errors functions wrappers swaps; do
   wait "${pids[$i]}" || { echo "failed: $group" >&2; failed=1; }
   i=$((i + 1))
 done

@@ -79,10 +79,14 @@ $ pgshell run
 /srv$ f='my photo.jpg'
 /srv$ ls -l "$f"
 /srv$ edit notes.txt
+/srv$ upload ~/Pictures/cat.jpg .
+/srv$ download photo.jpg /tmp
 ```
 
 - The arrows bring back the commands of this session; the history is not written to disk.
 - Tab completes commands, files and `$variables`. It needs `bash` on the server.
+- `upload LOCAL REMOTE` and `download REMOTE LOCAL` copy files over the same connection. Unlike
+  the commands of `pgshell`, they accept a directory as the target and hold the file in memory.
 - `edit FILE` opens a server file in the local `$VISUAL`, `$EDITOR` or `vi` and writes it back
   after the editor exits. It does not overwrite a file that has changed on the server
   meanwhile: your version then stays in a local temporary file, whose path is printed.
