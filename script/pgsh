@@ -1,0 +1,10 @@
+#!/bin/sh
+# Opens bash on the server in a terminal of its own, so that the arrow keys, Tab, Ctrl+C and
+# full-screen programs work. The server needs script from util-linux.
+saved=$(stty -g) || exit
+size=$(stty size)
+stty raw -echo
+pgshell stream "cd; TERM=xterm-256color script -qec 'stty rows ${size% *} cols ${size#* }; exec bash' /dev/null"
+code=$?
+stty "$saved"
+exit $code

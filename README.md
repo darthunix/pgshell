@@ -76,25 +76,33 @@ postgres@db:/srv$ exit
 `-i` gives the prompt, and `--noediting` keeps `bash` from repeating what you type. `2>&1` is
 needed as `bash` writes the prompt to `stderr`: on its own it often overtakes the output of the
 command before it, and then `bash` seems to hang. `bash` warns once that there is no job control,
-which does no harm. `exit` or Ctrl+D leaves the shell, and
-`pgshell` returns the exit code of the command.
-
-If the prompt does not show the directory, set it. An alias in `~/.zshrc` or `~/.bashrc` saves
-typing:
+which does no harm. `exit` or Ctrl+D leaves the shell, and `pgshell` returns the exit code of the
+command. If the prompt does not show the directory, set it:
 
 ```sh
-alias pgsh="pgshell stream \"PS1='\\w\\$ ' bash --norc --noediting -i 2>&1\""
+pgshell stream "PS1='\w\$ ' bash --norc --noediting -i 2>&1"
 ```
 
 Plain `bash` and `ssh bob@host2` have no prompt, so nothing shows that they are waiting: just type
 a line, and its output follows. To get a prompt on `host2` too, start `bash` there in the same way:
 `ssh bob@host2 'bash --noediting -i 2>&1'`.
 
-There is no completion with Tab; for that, use the prompt of [`run`](#run).
+Here you type a line locally, and Enter sends it, so the arrow keys and Tab do not reach `bash`,
+and Ctrl+C ends the whole stream. [`script/pgsh`](script/pgsh) opens `bash` in a terminal on the
+server instead. There they work, as do password prompts and full-screen programs such as `top`:
+
+```sh
+script/pgsh
+```
+
+- The server needs `script` from util-linux, which most Linux systems have.
+- Each key goes to the server and back, which takes a few tenths of a second.
+- Ctrl+C goes to the server too. If the connection hangs, close the window.
+- The size of the window is taken at the start.
 
 `ssh` runs as the OS user of the server, usually `postgres`, and cannot ask anything:
 
-- that user needs a key that `host2` accepts, as a password cannot be typed;
+- that user needs a key that `host2` accepts, or `script/pgsh`, where you can type a password;
 - `host2` must be a known host. `ssh -o StrictHostKeyChecking=accept-new bob@host2` adds it
   without a check, so do this only in a network you trust;
 - in a script for `bash`, write `ssh -n bob@host2 COMMAND`: without `-n`, `ssh` takes the lines
@@ -117,7 +125,7 @@ tar cz photos | pgshell stream 'tar xz -C /srv'          # send a directory
 - After a pause, input may take up to half a second to reach the command.
 - Each side holds at most `2 * PGSHELL_CHUNK` bytes of each stream in memory, however long
   the stream is; here `PGSHELL_CHUNK` is limited to 48000. A slow reader slows its writer down.
-- It is not a terminal: `vi`, `top` or a password prompt do not work.
+- It is not a terminal: `vi`, `top` or a password prompt work only in `script/pgsh`.
 
 `PGSHELL_PSQL` must answer each query while its input is still open. A wrapper that first
 collects all its input will not do: `stream` gives up after 30 s and starts nothing. If the
