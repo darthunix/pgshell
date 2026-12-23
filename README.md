@@ -52,27 +52,107 @@ The server needs `perl` with the modules that come with it. The calling role nee
 - `select, insert, delete` on `pgshell_buffer`, if another role ran `init`. A role with
   `select` on it can see the data of others while it is in transit.
 
-## Files and programs
+## Running commands
 
-```sh
-pgshell upload   photo.jpg /srv/photo.jpg    # to the server
-pgshell download /srv/photo.jpg copy.jpg     # from the server
-pgshell run      'ls -l /srv'                # run a shell command there
-pgshell run      'tar tz' - < archive.tgz    # - passes stdin to it
-pgshell run                                  # prompt for commands
-pgshell stream   'tail -f /var/log/syslog'   # pass data on while the command runs
+### stream
+
+`pgshell stream COMMAND` runs a command on the server and passes its input and output on while
+it runs. With `bash` as the command you get a shell on the server, and from there `ssh` takes
+you to other hosts:
+
+```
+$ pgshell stream 'bash --noediting -i 2>&1'
+pgshell: the command has started, Ctrl+D ends its input
+postgres@db:~/data$ cd /srv
+postgres@db:/srv$ du -sh .
+1.2G	.
+postgres@db:/srv$ ssh bob@host2
+hostname
+host2
+exit
+postgres@db:/srv$ exit
 ```
 
-- Paths on the server are best absolute: others are relative to its data directory.
-- `upload` overwrites the file on the server, but only touches it once all the data has
-  arrived. `download` fails if the local file exists.
-- `download` writes to `LOCAL.part` and renames it on success. After an interrupted
-  `download`, remove the leftover `LOCAL.part` by hand.
-- `run` prints the output and the standard error after the command has finished, and exits with
-  its exit code.
+`-i` gives the prompt, and `--noediting` keeps `bash` from repeating what you type. `2>&1` is
+needed as `bash` writes the prompt to `stderr`: on its own it often overtakes the output of the
+command before it, and then `bash` seems to hang. `bash` warns once that there is no job control,
+which does no harm. `exit` or Ctrl+D leaves the shell, and
+`pgshell` returns the exit code of the command.
 
-`run` without a command opens a prompt. All its commands go through one connection, and the
-directory, the variables and `$?` pass from one to the next:
+If the prompt does not show the directory, set it. An alias in `~/.zshrc` or `~/.bashrc` saves
+typing:
+
+```sh
+alias pgsh="pgshell stream \"PS1='\\w\\$ ' bash --norc --noediting -i 2>&1\""
+```
+
+Plain `bash` and `ssh bob@host2` have no prompt, so nothing shows that they are waiting: just type
+a line, and its output follows. To get a prompt on `host2` too, start `bash` there in the same way:
+`ssh bob@host2 'bash --noediting -i 2>&1'`.
+
+There is no completion with Tab; for that, use the prompt of [`run`](#run).
+
+`ssh` runs as the OS user of the server, usually `postgres`, and cannot ask anything:
+
+- that user needs a key that `host2` accepts, as a password cannot be typed;
+- `host2` must be a known host. `ssh -o StrictHostKeyChecking=accept-new bob@host2` adds it
+  without a check, so do this only in a network you trust;
+- in a script for `bash`, write `ssh -n bob@host2 COMMAND`: without `-n`, `ssh` takes the lines
+  that follow it.
+
+Such a key lets everyone who may run programs through PostgreSQL into `host2`.
+
+Any other command will do too:
+
+```sh
+pgshell stream 'tail -f /var/log/syslog' < /dev/null     # follow a log until Ctrl+C
+tar cz photos | pgshell stream 'tar xz -C /srv'          # send a directory
+```
+
+- The input is always passed on. Add `< /dev/null` if there is none.
+- If the answers come late, the program keeps its output back, as many do without a terminal.
+  `grep --line-buffered`, `sed -u`, `python3 -u` or `stdbuf -oL COMMAND` help.
+- Any bytes may be sent. The order of `stdout` relative to `stderr` is not kept; with `2>&1` at
+  the end of the command they are one stream.
+- After a pause, input may take up to half a second to reach the command.
+- Each side holds at most `2 * PGSHELL_CHUNK` bytes of each stream in memory, however long
+  the stream is; here `PGSHELL_CHUNK` is limited to 48000. A slow reader slows its writer down.
+- It is not a terminal: `vi`, `top` or a password prompt do not work.
+
+`PGSHELL_PSQL` must answer each query while its input is still open. A wrapper that first
+collects all its input will not do: `stream` gives up after 30 s and starts nothing. If the
+session is lost or replaced, `stream` ends with an error. It never reconnects or sends
+anything twice, as the command may already have acted on it.
+
+The command may run and be silent for as long as `pgshell` is there. It is stopped when:
+
+| Event | Time |
+|---|---|
+| `pgshell` is interrupted, e.g. with Ctrl+C, or a local stream fails | at once |
+| the session ends | within a second |
+| the server hears nothing from `pgshell`, although the session is still open | 30 s |
+| a stream is blocked: the command does not read its input, or nobody reads its output | 60 s |
+| the command has exited, but a process it started keeps its output open and is silent | 60 s |
+
+The command and its children get `TERM`, and `KILL` 5 seconds later. Then `pgshell` prints what
+has happened and exits with a code other than 0; if the server has not confirmed the stop, it
+says that the state of the command is unknown. A process that has left the process group of the
+command, for example with `setsid`, goes on.
+
+### run
+
+`run` is simpler: it sends all the input first and shows the output after the command has
+ended. Without a command it opens a prompt with history, completion and commands of its own to
+edit and copy files.
+
+```sh
+pgshell run                                  # prompt for commands
+pgshell run 'ls -l /srv'                     # one command
+pgshell run 'tar tz' - < archive.tgz         # - passes stdin to it
+```
+
+`run` with a command exits with its exit code. In the prompt all commands go through one
+connection, and the directory, the variables and `$?` pass from one to the next:
 
 ```
 $ pgshell run
@@ -106,46 +186,20 @@ It is not a terminal on the server:
   a command runs it ends the session and leaves a small temporary file with the variables on
   the server.
 
-### Streams
-
-`run` sends all the input before the command starts and shows the output after it has ended.
-`stream` passes both on while the command runs, so the two sides can talk:
+## Copying files
 
 ```sh
-pgshell stream 'while read -r name; do echo "hello, $name"; done'
+pgshell upload   photo.jpg /srv/photo.jpg    # to the server
+pgshell download /srv/photo.jpg copy.jpg     # from the server
 ```
 
-Type a name, and the answer comes at once, from the same command each time. Ctrl+D ends the
-input; the command can still print the rest, and its exit code becomes that of `pgshell`.
+- Paths on the server are best absolute: others are relative to its data directory.
+- `upload` overwrites the file on the server, but only touches it once all the data has
+  arrived. `download` fails if the local file exists.
+- `download` writes to `LOCAL.part` and renames it on success. After an interrupted
+  `download`, remove the leftover `LOCAL.part` by hand.
 
-- The input is always passed on, without `-`. Add `< /dev/null` if there is none.
-- Any bytes may be sent. The order of `stdout` relative to `stderr` is not kept.
-- After a pause, input may take up to half a second to reach the command.
-- Each side holds at most `2 * PGSHELL_CHUNK` bytes of each stream in memory, however long
-  the stream is; here `PGSHELL_CHUNK` is limited to 48000. A slow reader slows its writer down.
-- It is not a terminal either: `vi`, `top` or a password prompt do not work.
-
-`PGSHELL_PSQL` must answer each query while its input is still open. A wrapper that first
-collects all its input will not do: `stream` gives up after 30 s and starts nothing. If the
-session is lost or replaced, `stream` ends with an error. It never reconnects or sends
-anything twice, as the command may already have acted on it.
-
-The command may run and be silent for as long as `pgshell` is there. It is stopped when:
-
-| Event | Time |
-|---|---|
-| `pgshell` is interrupted, e.g. with Ctrl+C, or a local stream fails | at once |
-| the session ends | within a second |
-| the server hears nothing from `pgshell`, although the session is still open | 30 s |
-| a stream is blocked: the command does not read its input, or nobody reads its output | 60 s |
-| the command has exited, but a process it started keeps its output open and is silent | 60 s |
-
-The command and its children get `TERM`, and `KILL` 5 seconds later. Then `pgshell` prints what
-has happened and exits with a code other than 0; if the server has not confirmed the stop, it
-says that the state of the command is unknown. A process that has left the process group of the
-command, for example with `setsid`, goes on.
-
-### Chunks
+## Chunk size
 
 `PGSHELL_CHUNK` sets the number of bytes sent or received per query, 48000 by default.
 In a query and its output the data is in base64 and takes a third more space, so by default a

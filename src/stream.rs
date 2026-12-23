@@ -7,7 +7,7 @@
 use std::collections::VecDeque;
 use std::ffi::OsStr;
 use std::fs::File;
-use std::io::{self, Read, Write};
+use std::io::{self, IsTerminal, Read, Write};
 use std::num::NonZeroU32;
 use std::os::fd::AsFd;
 use std::path::Path;
@@ -59,6 +59,10 @@ pub fn stream(command: &OsStr, chunk: NonZeroU32) -> io::Result<u8> {
             "the server did not start the command; after an update of pgshell, run pgshell init",
         )),
         Ok(Some(_)) => {
+            // A command that waits for input would look like a connection that hangs.
+            if io::stdin().is_terminal() {
+                eprintln!("pgshell: the command has started, Ctrl+D ends its input");
+            }
             let [stdin, stdout, stderr] = [
                 io::stdin().as_fd().try_clone_to_owned(),
                 io::stdout().as_fd().try_clone_to_owned(),
